@@ -221,25 +221,33 @@ final class UiService {
     Map<String, Object> checks() {
         Settings s = settings();
         Map<String, Object> checks = new LinkedHashMap<>();
-        PathCheck root = folder(s.proxiesRoot(), "Not set: the proxy list stays empty");
+        PathCheck root = folder("proxies folder", s.proxiesRoot(), "Not set: the proxy list stays empty");
         if (root.exists()) {
+            long started = System.nanoTime();
             try {
                 int count = proxyDirs(s).size();
                 root = new PathCheck(root.path(), true, count + " proxy bundle(s) found");
-            } catch (IOException e) {
+                FolderTrace.outcome("proxies folder", root.message(), started);
+            } catch (IOException | RuntimeException e) {
                 root = new PathCheck(root.path(), false, e.getMessage());
+                FolderTrace.outcome("proxies folder", "scan failed: " + FolderTrace.describe(e), started);
+                FolderTrace.walk("proxies folder", Path.of(root.path()), SCAN_DEPTH);
             }
         }
         checks.put("proxiesRoot", root);
         List<PathCheck> sharedFlows = new ArrayList<>();
         for (String dir : s.sharedFlowDirs()) {
-            PathCheck check = folder(dir, "");
+            PathCheck check = folder("shared flow folder", dir, "");
             if (check.exists()) {
+                long started = System.nanoTime();
                 try (Stream<Path> paths = Files.walk(Path.of(dir), 5)) {
                     long count = paths.filter(p -> p.getFileName().toString().equals("sharedflowbundle")).count();
                     check = new PathCheck(dir, true, count + " shared flow(s) found");
+                    FolderTrace.outcome("shared flow folder", check.message(), started);
                 } catch (IOException | UncheckedIOException e) {
                     check = new PathCheck(dir, false, e.getMessage());
+                    FolderTrace.outcome("shared flow folder", "scan failed: " + FolderTrace.describe(e), started);
+                    FolderTrace.walk("shared flow folder", Path.of(dir), 5);
                 }
             }
             sharedFlows.add(check);
@@ -254,9 +262,10 @@ final class UiService {
         return checks;
     }
 
-    private static PathCheck folder(String path, String whenEmpty) {
+    private static PathCheck folder(String label, String path, String whenEmpty) {
         if (path.isEmpty()) return new PathCheck("", false, whenEmpty);
-        if (!Files.isDirectory(Path.of(path))) return new PathCheck(path, false, "Folder not found");
+        String problem = FolderTrace.check(label, path);
+        if (problem != null) return new PathCheck(path, false, problem);
         return new PathCheck(path, true, "");
     }
 
