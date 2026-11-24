@@ -109,6 +109,12 @@ const api = {
   sendSnapshot: (id, label) => request('POST', '/api/snapshots/send?id=' + encodeURIComponent(id), {label}),
   importSnapshot: (id, apply) => request('POST', '/api/snapshots/import?id=' + encodeURIComponent(id) + (apply ? '&apply=true' : '')),
   deleteSnapshot: id => request('POST', '/api/snapshots/delete?id=' + encodeURIComponent(id)),
+  library: refresh => request('GET', '/api/documentation' + (refresh ? '?refresh=true' : '')),
+  libraryFile: path => request('GET', '/api/documentation/file?path=' + encodeURIComponent(path)),
+  librarySave: (path, content, base) => request('POST', '/api/documentation/save', {path, content, base}),
+  libraryMove: (from, to) => request('POST', '/api/documentation/move', {from, to}),
+  libraryDelete: path => request('POST', '/api/documentation/delete', {path}),
+  libraryFolder: path => request('POST', '/api/documentation/folder', {path}),
 };
 
 function stepQuery(id, bundle, step) {
@@ -356,11 +362,11 @@ let currentHash = location.hash;
 async function route() {
   const [name = 'proxies', ...rest] = location.hash.replace(/^#\/?/, '').split('/');
   const routes = {proxies: proxiesView, proxy: proxyView, editor: editorView, overview: overviewView, snapshots: snapshotsView,
-    idp: idpView, settings: settingsView};
+    documentation: documentationView, idp: idpView, settings: settingsView};
   const render = routes[name] || proxiesView;
   document.querySelectorAll('[data-nav]').forEach(a =>
     a.classList.toggle('active', a.dataset.nav === (name === 'proxy' || name === 'editor' ? 'proxies' : name)));
-  document.body.classList.toggle('wide', name === 'editor');
+  document.body.classList.toggle('wide', name === 'editor' || name === 'documentation');
   const token = ++renderToken;
   leaveGuard = null;
   if (leaveView) leaveView();
@@ -3619,6 +3625,473 @@ async function editorView(id, isCurrent) {
 // ---------------------------------------------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------------------------
+// Documentation
+// ---------------------------------------------------------------------------------------------------------------
+
+const DOC_LANGUAGES = {md: 'markdown', markdown: 'markdown', txt: 'plaintext', log: 'plaintext', csv: 'plaintext',
+  json: 'json', html: 'html', htm: 'html', xml: 'xml', xsd: 'xml', wsdl: 'xml', xsl: 'xml', xslt: 'xml', svg: 'xml',
+  js: 'javascript', mjs: 'javascript', ts: 'typescript', css: 'css', yaml: 'yaml', yml: 'yaml', sh: 'shell',
+  bash: 'shell', ps1: 'powershell', bat: 'bat', cmd: 'bat', sql: 'sql', java: 'java', py: 'python', properties: 'ini',
+  ini: 'ini', toml: 'ini', feature: 'plaintext', graphql: 'graphql', proto: 'protobuf'};
+const DOC_IMAGES = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
+const DOC_PREVIEW = {markdown: 'markdown', html: 'html'};
+/** What the page last showed, so coming back opens it again. */
+const docState = {path: null, folder: '', preview: false};
+
+function docExtension(path) {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function docParent(path) {
+  const slash = path.lastIndexOf('/');
+  return slash < 0 ? '' : path.slice(0, slash);
+}
+
+function docName(path) {
+  return path.slice(path.lastIndexOf('/') + 1);
+}
+
+function docDownloadUrl(path, inline) {
+  return '/api/documentation/download?path=' + encodeURIComponent(path) + (inline ? '&inline=true' : '');
+}
+
+/** Asks for one line of text, offered with a value; resolves to the trimmed text, or to null when cancelled. */
+function lineDialog(title, message, label, value, confirmLabel) {
+  return new Promise(resolve => {
+    const input = h('input', {type: 'text', value, 'aria-label': label, spellcheck: 'false',
+      oninput: () => { confirmButton.disabled = !input.value.trim(); },
+      onkeydown: e => { if (e.key === 'Enter' && input.value.trim()) { e.preventDefault(); confirmButton.click(); } }});
+    const confirmButton = h('button', {type: 'button', class: 'primary', disabled: !value.trim(),
+      onclick: () => { const text = input.value.trim(); dialog.close(); resolve(text); }}, confirmLabel);
+    const dialog = h('dialog', {},
+      h('h2', {}, title), message ? h('p', {}, message) : null, input,
+      h('div', {class: 'actions'},
+        h('button', {type: 'button', onclick: () => { dialog.close(); resolve(null); }}, 'Cancel'), confirmButton));
+    dialog.addEventListener('close', () => { dialog.remove(); resolve(null); });
+    document.body.append(dialog);
+    dialog.showModal();
+    input.focus();
+    // the name selected, without its extension, ready to be typed over
+    const start = value.lastIndexOf('/') + 1;
+    const dot = value.lastIndexOf('.');
+    input.setSelectionRange(start, dot > start ? dot : value.length);
+  });
+}
+
+async function documentationView(_, isCurrent) {
+  const [listing, monaco] = await Promise.all([api.library(), loadMonaco()]);
+  if (!isCurrent()) return null;
+
+  let files = listing.files;
+  let folders = listing.folders;
+  /** Text files opened in this visit, by path: {model, version, savedId}; binary ones: {binary, entry}. */
+  const opened = new Map();
+  let current = null;
+  let folder = docState.folder;
+  let previewTimer = null;
+  const collapsed = new Set();
+  let shownMarks = null;
+  const disposables = [];
+
+  const rootLabel = h('span', {class: 'meta'});
+  const showListed = listed => {
+    rootLabel.textContent = 'Shared with the team. List as of ' + new Date(listed).toLocaleString() + '.';
+  };
+  showListed(listing.listed);
+  const filter = h('input', {type: 'search', placeholder: 'Filter by name', 'aria-label': 'Filter the files',
+    oninput: () => renderTree()});
+  const tree = h('div', {class: 'doc-tree-list', role: 'tree'});
+  const fileInput = h('input', {type: 'file', multiple: true, hidden: true,
+    onchange: () => { upload([...fileInput.files]); fileInput.value = ''; }});
+  const saveButton = h('button', {type: 'button', class: 'primary', onclick: () => save()}, 'Save');
+  const previewButton = h('button', {type: 'button', 'aria-pressed': 'false', onclick: () => togglePreview()}, 'Preview');
+  const downloadLink = h('a', {class: 'button'}, 'Download');
+  const renameButton = h('button', {type: 'button', onclick: () => rename(current)}, 'Rename');
+  const deleteButton = h('button', {type: 'button', onclick: () => remove(current)}, 'Delete');
+  const title = h('div', {class: 'doc-title'});
+  const folderLabel = h('span', {class: 'meta'});
+  const folderActions = h('span', {class: 'actions'}, folderLabel,
+    h('button', {type: 'button', onclick: () => renameFolder()}, 'Rename'),
+    h('button', {type: 'button', title: 'Only an empty folder can be deleted', onclick: () => removeFolder()}, 'Delete'));
+  const fileActions = h('div', {class: 'actions'}, previewButton, downloadLink, renameButton, deleteButton, saveButton);
+  const host = h('div', {class: 'doc-host'});
+  const preview = h('div', {class: 'doc-preview'});
+  const other = h('div', {class: 'doc-other'});
+  const main = h('section', {class: 'doc-main'}, h('div', {class: 'doc-file-head'}, title, fileActions),
+    h('div', {class: 'doc-panes'}, host, preview, other));
+
+  const editor = monaco.editor.create(host, {
+    automaticLayout: true, minimap: {enabled: false}, fontSize: 13, scrollBeyondLastLine: false, model: null,
+    wordWrap: 'on', theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'vs-dark' : 'vs',
+  });
+  // Ctrl/Cmd+S saves wherever the focus is on the page
+  const onSave = e => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's' && !document.querySelector('dialog[open]')) {
+      e.preventDefault();
+      save();
+    }
+  };
+  document.addEventListener('keydown', onSave, true);
+  disposables.push({dispose: () => document.removeEventListener('keydown', onSave, true)});
+  disposables.push(editor.onDidChangeModelContent(() => {
+    renderState();
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(renderPreview, 300);
+  }));
+
+  const dirty = () => [...opened].filter(([, f]) => f.model && f.model.getAlternativeVersionId() !== f.savedId).map(([p]) => p);
+  leaveGuard = silent => !dirty().length || (!silent && confirm('Discard your unsaved changes?'));
+  leaveView = () => {
+    clearTimeout(previewTimer);
+    disposables.forEach(d => d.dispose());
+    editor.dispose();
+    opened.forEach(f => f.model && f.model.dispose());
+  };
+
+  const page = h('div', {class: 'doc-page',
+      ondragover: e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); page.classList.add('dropping'); } },
+      ondragleave: e => { if (!page.contains(e.relatedTarget)) page.classList.remove('dropping'); },
+      ondrop: e => {
+        page.classList.remove('dropping');
+        if (!e.dataTransfer.files.length) return;
+        e.preventDefault();
+        upload([...e.dataTransfer.files]);
+      }},
+    h('div', {class: 'editor-head'},
+      h('b', {}, 'Documentation'), rootLabel, h('span', {class: 'spacer'}), folderActions,
+      h('button', {type: 'button', onclick: () => newFile()}, 'New file'),
+      h('button', {type: 'button', onclick: () => newFolder()}, 'New folder'),
+      h('button', {type: 'button', title: 'Or drop files on the page', onclick: () => fileInput.click()}, 'Upload'),
+      h('button', {type: 'button', title: 'Asks the backend for the files of the team again', onclick: e => busy(e.currentTarget, 'Refreshing…', () => refresh(true))}, 'Refresh'), fileInput),
+    h('div', {class: 'doc-body'},
+      h('nav', {class: 'doc-tree', 'aria-label': 'Files'}, filter, tree),
+      main));
+
+  function entryOf(path) {
+    return files.find(f => f.path === path);
+  }
+
+  function renderTree() {
+    const text = filter.value.trim().toLowerCase();
+    const dirtyPaths = new Set(dirty());
+    const fileRow = (entry, depth, label) => h('button', {type: 'button', role: 'treeitem',
+        class: 'editor-file' + (entry.path === current ? ' on' : ''), style: 'padding-left:' + (12 + depth * 14) + 'px',
+        title: entry.path + ' — ' + size(entry.size) + ', ' + new Date(entry.modified).toLocaleString(),
+        onclick: () => open(entry.path)},
+      h('span', {class: 'name'}, label), dirtyPaths.has(entry.path) ? h('span', {title: 'Unsaved changes'}, '●') : null);
+    if (text) {
+      const found = files.filter(f => f.path.toLowerCase().includes(text));
+      tree.replaceChildren(...(found.length ? found.map(f => fileRow(f, 0, f.path)) : [h('p', {class: 'meta'}, 'No file matches.')]));
+      return;
+    }
+    if (!files.length && !folders.length) {
+      tree.replaceChildren(h('p', {class: 'meta'}, 'No file yet. Create one, upload some, or drop them on the page.'));
+      return;
+    }
+    const rows = [];
+    const folderRow = (path, depth) => {
+      const shut = collapsed.has(path);
+      rows.push(h('button', {type: 'button', role: 'treeitem', 'aria-expanded': String(!shut),
+          class: 'editor-file doc-folder' + (path === folder ? ' on' : ''), style: 'padding-left:' + (4 + depth * 14) + 'px',
+          title: path + ' — new files and uploads go here',
+          onclick: () => {
+            // a click on the picked folder opens or closes it; on another one, picks it
+            if (folder === path && !shut) collapsed.add(path); else collapsed.delete(path);
+            folder = docState.folder = path;
+            renderTree();
+            renderState();
+          }},
+        h('span', {class: 'name'}, (shut ? '▸ ' : '▾ ') + docName(path))));
+      if (!shut) children(path, depth + 1);
+    };
+    const children = (parent, depth) => {
+      folders.filter(f => docParent(f) === parent).forEach(f => folderRow(f, depth));
+      files.filter(f => docParent(f.path) === parent).forEach(f => rows.push(fileRow(f, depth, docName(f.path))));
+    };
+    rows.push(h('button', {type: 'button', class: 'editor-file doc-folder' + (folder === '' ? ' on' : ''),
+      title: 'All the documentation — new files and uploads go here',
+      onclick: () => { folder = docState.folder = ''; renderTree(); renderState(); }}, h('span', {class: 'name'}, 'All files')));
+    children('', 0);
+    tree.replaceChildren(...rows);
+  }
+
+  function renderState() {
+    const file = current && opened.get(current);
+    const text = file && file.model;
+    const changed = text && file.model.getAlternativeVersionId() !== file.savedId;
+    saveButton.disabled = !changed;
+    saveButton.hidden = !text;
+    fileActions.hidden = !current;
+    const language = text ? file.model.getLanguageId() : null;
+    previewButton.hidden = !DOC_PREVIEW[language];
+    previewButton.setAttribute('aria-pressed', String(docState.preview));
+    previewButton.classList.toggle('on', docState.preview);
+    main.classList.toggle('previewing', !!(DOC_PREVIEW[language] && docState.preview));
+    main.classList.toggle('editing', !!text);
+    title.replaceChildren(...(current
+      ? [h('b', {}, docName(current)), docParent(current) ? h('span', {class: 'meta'}, ' in ' + docParent(current)) : '',
+        changed ? h('span', {class: 'meta'}, ' — unsaved') : '']
+      : [h('span', {class: 'meta'}, files.length ? 'Pick a file on the left.' : '')]));
+    if (current) {
+      downloadLink.href = docDownloadUrl(current);
+      downloadLink.setAttribute('download', docName(current));
+    }
+    folderActions.hidden = !folder;
+    folderLabel.textContent = folder ? 'Folder ' + docName(folder) + ':' : '';
+    // the tree is drawn again only when what it marks changed, not at each key typed
+    const marks = [current, folder, ...dirty()].join('\n');
+    if (marks !== shownMarks) {
+      shownMarks = marks;
+      renderTree();
+    }
+  }
+
+  function renderPreview() {
+    const file = current && opened.get(current);
+    if (!file || !file.model || !docState.preview) return;
+    const kind = DOC_PREVIEW[file.model.getLanguageId()];
+    if (kind === 'markdown') preview.replaceChildren(markdown(file.model.getValue()));
+    // no script runs in it, and it can reach nothing of the page
+    else if (kind === 'html') preview.replaceChildren(h('iframe', {sandbox: '', title: 'Preview', srcdoc: file.model.getValue()}));
+  }
+
+  function togglePreview() {
+    docState.preview = !docState.preview;
+    renderState();
+    renderPreview();
+  }
+
+  async function open(path) {
+    if (!opened.has(path)) {
+      let data;
+      try {
+        data = await api.libraryFile(path);
+      } catch (error) {
+        toast(error.message, true);
+        return;
+      }
+      if (data.text) {
+        const language = DOC_LANGUAGES[docExtension(path)] || 'plaintext';
+        const model = monaco.editor.createModel(data.content, language);
+        opened.set(path, {model, version: data.version, savedId: model.getAlternativeVersionId()});
+      } else {
+        opened.set(path, {binary: true});
+      }
+    }
+    current = docState.path = path;
+    folder = docState.folder = docParent(path);
+    const file = opened.get(path);
+    if (file.model) {
+      editor.setModel(file.model);
+      other.replaceChildren();
+      // shown first: a hidden editor takes no focus
+      renderState();
+      renderPreview();
+      editor.focus();
+    } else {
+      editor.setModel(null);
+      const entry = entryOf(path) || {size: 0, modified: new Date().toISOString()};
+      other.replaceChildren(
+        DOC_IMAGES.includes(docExtension(path)) ? h('img', {src: docDownloadUrl(path, true) + '&t=' + Date.parse(entry.modified), alt: docName(path)}) : '',
+        h('p', {}, 'This file does not open in the editor: it is not UTF-8 text, or it is larger than 5 MB.'),
+        h('p', {class: 'meta'}, size(entry.size) + ', changed ' + new Date(entry.modified).toLocaleString() + '.'),
+        h('a', {class: 'button', href: docDownloadUrl(path), download: docName(path)}, 'Download'));
+    }
+    renderState();
+  }
+
+  function close(path) {
+    const file = opened.get(path);
+    if (file && file.model) file.model.dispose();
+    opened.delete(path);
+    if (current === path) {
+      current = docState.path = null;
+      editor.setModel(null);
+      other.replaceChildren();
+      preview.replaceChildren();
+    }
+  }
+
+  /** The list as the app holds it, which follows what is done here; {@code fresh} asks the backend again. */
+  async function reload(fresh) {
+    const data = await api.library(fresh);
+    files = data.files;
+    folders = data.folders;
+    showListed(data.listed);
+  }
+
+  async function refresh(fresh) {
+    try {
+      await reload(fresh);
+    } catch (error) {
+      toast(error.message, true);
+      return;
+    }
+    // files gone from the folder are closed, unless they hold unsaved changes
+    const unsaved = new Set(dirty());
+    [...opened.keys()].filter(p => !entryOf(p) && !unsaved.has(p)).forEach(close);
+    renderTree();
+    renderState();
+  }
+
+  async function save() {
+    const path = current;
+    const file = path && opened.get(path);
+    if (!file || !file.model || file.model.getAlternativeVersionId() === file.savedId) return;
+    const id = file.model.getAlternativeVersionId();
+    saveButton.disabled = true;
+    try {
+      const saved = await api.librarySave(path, file.model.getValue(), file.version);
+      file.version = saved.version;
+      file.savedId = id;
+      const index = files.findIndex(f => f.path === path);
+      if (index >= 0) files[index] = {path, size: saved.size, modified: saved.modified};
+      toast('Saved ' + docName(path));
+    } catch (error) {
+      if (/changed since|deleted or moved/.test(error.message)
+        && await confirmDialog('The file changed for the team', error.message.replace(/: open it again.*$/, '.')
+          + ' Open its latest version? Your changes to it are lost.', 'Open it')) {
+        close(path);
+        await refresh(true);
+        if (entryOf(path)) await open(path);
+      } else {
+        toast(error.message, true);
+      }
+    }
+    renderState();
+  }
+
+  async function newFile() {
+    const path = await lineDialog('New file', 'Its path in the documentation; folders are created as needed.',
+      'Path of the new file', (folder ? folder + '/' : '') + 'untitled.md', 'Create');
+    if (!path) return;
+    try {
+      const saved = await api.librarySave(path, '', null);
+      await reload();
+      renderTree();
+      await open(saved.path);
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
+  async function newFolder() {
+    const path = await lineDialog('New folder', null, 'Path of the new folder', (folder ? folder + '/' : '') + 'new-folder', 'Create');
+    if (!path) return;
+    try {
+      const made = await api.libraryFolder(path);
+      await reload();
+      folder = docState.folder = made.path;
+      renderTree();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
+  async function upload(list) {
+    if (!list.length) return;
+    let added = 0;
+    for (const file of list) {
+      const path = (folder ? folder + '/' : '') + file.name;
+      let replace = false;
+      if (entryOf(path)) {
+        if (dirty().includes(path)) {
+          toast(path + ' has unsaved changes: save or discard them first', true);
+          continue;
+        }
+        if (!await confirmDialog('Replace ' + file.name + '?', path + ' already exists.', 'Replace')) continue;
+        replace = true;
+      }
+      try {
+        const response = await fetch('/api/documentation/upload?path=' + encodeURIComponent(path) + (replace ? '&replace=true' : ''),
+          {method: 'POST', headers: {'X-Apigee-Map': '1', 'Content-Type': 'application/octet-stream'}, body: file});
+        if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || response.statusText);
+        if (replace) close(path);
+        added++;
+      } catch (error) {
+        toast(file.name + ': ' + error.message, true);
+      }
+    }
+    await refresh();
+    if (added) toast(added === 1 ? 'File added' : added + ' files added');
+  }
+
+  async function rename(path) {
+    if (!path) return;
+    const target = await lineDialog('Rename or move', 'Its new path in the documentation.', 'New path', path, 'Rename');
+    if (!target || target === path) return;
+    try {
+      const moved = await api.libraryMove(path, target);
+      const file = opened.get(path);
+      if (file) {
+        opened.delete(path);
+        // a new extension may call for another language; the text and its unsaved changes stay
+        if (file.model) monaco.editor.setModelLanguage(file.model, DOC_LANGUAGES[docExtension(moved.path)] || 'plaintext');
+        opened.set(moved.path, file);
+      }
+      if (current === path) current = docState.path = moved.path;
+      await reload();
+      if (current === moved.path) folder = docState.folder = docParent(moved.path);
+      renderTree();
+      renderState();
+      renderPreview();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
+  async function remove(path) {
+    if (!path) return;
+    if (!await confirmDialog('Delete ' + docName(path) + '?', path + ' is deleted for the whole team. This cannot be undone.', 'Delete')) return;
+    try {
+      await api.libraryDelete(path);
+      close(path);
+      await refresh();
+      toast('Deleted ' + docName(path));
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
+  async function renameFolder() {
+    const target = await lineDialog('Rename or move the folder', 'Its new path in the documentation.', 'New path', folder, 'Rename');
+    if (!target || target === folder) return;
+    const unsaved = dirty().filter(p => p.startsWith(folder + '/'));
+    if (unsaved.length) {
+      toast('Save the files of this folder first: ' + unsaved.join(', '), true);
+      return;
+    }
+    try {
+      const moved = await api.libraryMove(folder, target);
+      [...opened.keys()].filter(p => p.startsWith(folder + '/')).forEach(close);
+      folder = docState.folder = moved.path;
+      await refresh();
+      toast('Folder renamed');
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
+  async function removeFolder() {
+    if (!await confirmDialog('Delete the folder ' + folder + '?', 'Only an empty folder can be deleted.', 'Delete')) return;
+    try {
+      await api.libraryDelete(folder);
+      folder = docState.folder = docParent(folder);
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }
+
+  renderTree();
+  renderState();
+  if (docState.path && entryOf(docState.path)) open(docState.path);
+  return page;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Snapshots

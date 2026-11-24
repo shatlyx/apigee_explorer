@@ -44,14 +44,20 @@ public final class UiServer {
     private static final Map<String, String> MONACO_TYPES = Map.of("js", "text/javascript", "css", "text/css",
             "ttf", "font/ttf");
 
+    private static final Map<String, String> IMAGES = Map.of("png", "image/png", "jpg", "image/jpeg",
+            "jpeg", "image/jpeg", "gif", "image/gif", "webp", "image/webp");
+
     private final UiService service;
     private final EditorService editor;
     private final MockIdp idp;
     private final HttpServer server;
     private final SnapshotService snapshots;
+    private final DocumentationLibrary documentation;
 
     private UiServer(UiService service, EditorService editor, MockIdp idp, HttpServer server) {
         this.snapshots = new SnapshotService(service);
+        this.documentation = new DocumentationLibrary((type, body) -> service.backend().call(type, body),
+                service.historyRoot().toAbsolutePath().normalize().resolveSibling("library"));
         this.service = service;
         this.editor = editor;
         this.idp = idp;
@@ -253,6 +259,37 @@ public final class UiServer {
             case "POST /api/snapshots/import" -> json(exchange, 200,
                     snapshots.importSnapshot(query.get("id"), "true".equals(query.get("apply"))));
             case "POST /api/snapshots/delete" -> json(exchange, 200, snapshots.delete(query.get("id")));
+            case "GET /api/documentation" -> json(exchange, 200, documentation.list("true".equals(query.get("refresh"))));
+            case "GET /api/documentation/file" -> json(exchange, 200, documentation.read(query.get("path")));
+            case "POST /api/documentation/save" -> {
+                Map<?, ?> request = (Map<?, ?>) Json.parse(body(exchange));
+                json(exchange, 200, documentation.save(text(request.get("path")), text(request.get("content")),
+                        text(request.get("base"))));
+            }
+            case "POST /api/documentation/upload" -> json(exchange, 200, documentation.upload(query.get("path"),
+                    bytes(exchange, DocumentationLibrary.MAX_UPLOAD), "true".equals(query.get("replace"))));
+            case "GET /api/documentation/download" -> {
+                DocumentationLibrary.Download download = documentation.download(query.get("path"));
+                String image = IMAGES.get(download.fileName().substring(download.fileName().lastIndexOf('.') + 1)
+                        .toLowerCase(java.util.Locale.ROOT));
+                // shown in the page: only raster images, which run nothing
+                if (image != null && "true".equals(query.get("inline"))) {
+                    send(exchange, 200, image, download.bytes());
+                } else {
+                    exchange.getResponseHeaders().add("Content-Disposition", attachment(download.fileName()));
+                    send(exchange, 200, "application/octet-stream", download.bytes());
+                }
+            }
+            case "POST /api/documentation/move" -> {
+                Map<?, ?> request = (Map<?, ?>) Json.parse(body(exchange));
+                json(exchange, 200, documentation.move(text(request.get("from")), text(request.get("to"))));
+            }
+            case "POST /api/documentation/delete" -> {
+                documentation.delete(text(((Map<?, ?>) Json.parse(body(exchange))).get("path")));
+                json(exchange, 200, Map.of());
+            }
+            case "POST /api/documentation/folder" -> json(exchange, 200,
+                    documentation.folder(text(((Map<?, ?>) Json.parse(body(exchange))).get("path"))));
             default -> json(exchange, 404, Map.of("error", "Not found: " + method + " " + path));
         }
     }
@@ -291,6 +328,26 @@ public final class UiServer {
         try (InputStream in = exchange.getRequestBody()) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
+    }
+
+    /** The body as it came, refused above {@code max} bytes. */
+    private static byte[] bytes(HttpExchange exchange, int max) throws IOException {
+        try (InputStream in = exchange.getRequestBody()) {
+            byte[] bytes = in.readNBytes(max + 1);
+            if (bytes.length > max) throw new UiService.UiException(413, "Files above " + max / 1024 / 1024 + " MB cannot be added");
+            return bytes;
+        }
+    }
+
+    private static String text(Object value) {
+        return value instanceof String s ? s : null;
+    }
+
+    /** A Content-Disposition for any file name: plain ASCII in filename, the name itself in filename*. */
+    static String attachment(String name) {
+        String ascii = name.replaceAll("[^A-Za-z0-9._ -]", "_");
+        return "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''"
+                + java.net.URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static void sendAsset(HttpExchange exchange, String name) throws IOException {

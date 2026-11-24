@@ -62,6 +62,14 @@ class UiServerTest {
     }
 
     @Test
+    void documentationPathsAreCheckedBeforeAnyCall() throws Exception {
+        assertEquals(400, get("/api/documentation/file?path=../settings.json").statusCode());
+        assertEquals(400, send("POST", "/api/documentation/save", "{\"path\": \"/etc/x\", \"content\": \"x\"}", true).statusCode());
+        assertEquals(403, send("POST", "/api/documentation/delete", "{\"path\": \"a.md\"}", false).statusCode());
+        assertEquals("attachment; filename=\"r_sum_.png\"; filename*=UTF-8''r%C3%A9sum%C3%A9.png", UiServer.attachment("résumé.png"));
+    }
+
+    @Test
     void theMockIdpIsDrivenFromThePage() throws Exception {
         Map<?, ?> status = (Map<?, ?>) Json.parse(get("/api/idp").body());
         assertEquals(false, status.get("running"));
