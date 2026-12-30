@@ -270,7 +270,7 @@ final class SnapshotService {
     }
 
     /** A file of the zip. */
-    private record ZipFile(byte[] bytes, FileTime time) {
+    record ZipFile(byte[] bytes, FileTime time) {
     }
 
     /** Where a bundle of the snapshot goes, and how it differs from what is there. */

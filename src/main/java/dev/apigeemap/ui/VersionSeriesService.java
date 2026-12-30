@@ -18,6 +18,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -27,8 +28,9 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * The local series of proxy versions: the {@code vNNN-<subject>/} folders of the versions root of the settings. Only
- * reads files; an unset, invalid or missing versions root is an empty series. {@link #push} hands a version to the
- * backend: its zip as a blob, and its entry in the manifest of the series.
+ * an unset, invalid or missing versions root is an empty series. {@link #push} hands a version to the backend: its zip
+ * as a blob, and its entry in the manifest of the series. {@link #list} compares the two sides, {@link #pull} writes
+ * chosen versions of the backend into the versions root and {@link #delete} removes one from the backend.
  */
 final class VersionSeriesService {
 
@@ -222,6 +224,226 @@ final class VersionSeriesService {
         result.put("parts", sent);
         result.put("manifest", written.get("manifest"));
         return result;
+    }
+
+    /**
+     * The versions held here and those of the manifest, by their number: {@code {series, versions: [{name, order,
+     * base, state, size, changes}], changelog, versionsSummary}}. {@code state} is {@code localOnly},
+     * {@code remoteOnly}, {@code same} or {@code differs}; {@code size} is that of the blob the manifest lists, 0 when
+     * there is none.
+     */
+    Map<String, Object> list() throws IOException {
+        List<LocalVersion> local = scan();
+        BackendClient backend = service.backend();
+        String series = series(backend);
+        Map<?, ?> current = series.isEmpty() ? Map.of() : manifest(backend, series);
+        Map<String, Map<?, ?>> remote = new LinkedHashMap<>();
+        for (Map<?, ?> entry : versions(current)) remote.put(String.valueOf(entry.get("name")), entry);
+
+        List<Map<String, Object>> versions = new ArrayList<>();
+        for (LocalVersion version : local) {
+            Map<?, ?> entry = remote.remove(version.name());
+            String state = entry == null ? "localOnly"
+                    : fingerprint(version.folder()).equals(entry.get("sha256")) ? "same" : "differs";
+            versions.add(row(version.name(), version.order(), version.base(), state,
+                    entry == null ? null : entry.get("size"), version.changes()));
+        }
+        remote.forEach((name, entry) -> versions.add(row(name, entry.get("order"), entry.get("base"), "remoteOnly",
+                entry.get("size"), entry.get("changes"))));
+        versions.sort(Comparator.comparingInt((Map<String, Object> v) -> (Integer) v.get("order"))
+                .thenComparing(v -> (String) v.get("name")));
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("series", series);
+        result.put("versions", versions);
+        result.put("changelog", text(current.get("changelog")));
+        result.put("versionsSummary", text(current.get("versionsSummary")));
+        return result;
+    }
+
+    /**
+     * Writes chosen versions of the backend into the versions root and gives their names. Each one is fetched and
+     * checked whole before anything of it is written. Over a version held here, the files a blob carries become those
+     * of the backend and the others stay. The documents of the versions root are left alone.
+     */
+    List<String> pull(List<String> versions) throws IOException {
+        Path root = root();
+        if (root == null) {
+            throw new UiService.UiException(409, "Set an existing versions folder in Settings first");
+        }
+        BackendClient backend = service.backend();
+        String series = series(backend);
+        if (series.isEmpty()) throw new UiService.UiException(404, "The backend holds no series");
+        Map<String, Map<?, ?>> listed = new LinkedHashMap<>();
+        for (Map<?, ?> entry : versions(manifest(backend, series))) {
+            listed.put(String.valueOf(entry.get("name")), entry);
+        }
+        // all are checked before the first one is fetched
+        for (String version : versions) {
+            Map<?, ?> entry = listed.get(version);
+            if (entry == null) throw new UiService.UiException(404, "No such version on the backend: " + version);
+            if (!FOLDER.matcher(version).matches() || version.chars().anyMatch(c -> c < ' ' || "/\\:".indexOf(c) >= 0)) {
+                throw new UiService.UiException(422, "Not the name of a version folder: " + version);
+            }
+            if (entry.get("blob") == null) {
+                throw new UiService.UiException(409, "Only the description of " + version
+                        + " is on the backend: its files were never sent");
+            }
+        }
+        List<String> written = new ArrayList<>();
+        for (String version : versions) {
+            Map<?, ?> entry = listed.get(version);
+            byte[] bytes = blob(backend, String.valueOf(entry.get("blob")), version);
+            write(root, version, bytes, text(entry.get("changes")));
+            written.add(version);
+        }
+        return written;
+    }
+
+    /** Removes a version from the backend, not from here, and gives the manifest left. */
+    Map<String, Object> delete(String version) throws IOException {
+        BackendClient backend = service.backend();
+        String series = series(backend);
+        if (series.isEmpty()) throw new UiService.UiException(404, "The backend holds no series");
+        Map<?, ?> answer;
+        try {
+            answer = map(backend.call("seriesDelete", Map.of("series", series, "version", version)));
+        } catch (IOException e) {
+            throw failure(e);
+        }
+        Map<String, Object> manifest = new LinkedHashMap<>();
+        map(answer.get("manifest")).forEach((k, v) -> manifest.put(String.valueOf(k), v));
+        return manifest;
+    }
+
+    /**
+     * The series of the versions held here. A workstation that holds none yet takes the one of the backend, which
+     * costs a call of its own; empty when the backend has none.
+     */
+    private String series(BackendClient backend) throws IOException {
+        String local = seriesId();
+        if (!local.isEmpty()) return local;
+        List<String> known = new ArrayList<>();
+        try {
+            if (map(backend.call("seriesList", Map.of())).get("series") instanceof List<?> all) {
+                for (Object item : all) known.add(String.valueOf(map(item).get("series")));
+            }
+        } catch (IOException e) {
+            throw failure(e);
+        }
+        if (known.size() > 1) {
+            throw new UiService.UiException(409, "The backend holds several series (" + String.join(", ", known)
+                    + "): put one version of the wanted one in the versions folder first");
+        }
+        return known.isEmpty() ? "" : known.getFirst();
+    }
+
+    /** The zip of a version, part after part, checked against the size and hash of its blob. */
+    private static byte[] blob(BackendClient backend, String id, String version) {
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        Map<?, ?> blob = Map.of();
+        int parts = 1;
+        for (int i = 0; i < parts; i++) {
+            Map<?, ?> part;
+            try {
+                part = map(backend.call("seriesBlobGet", Map.of("id", id, "index", i)));
+            } catch (IOException e) {
+                throw failure(e);
+            }
+            if (i == 0) {
+                blob = map(part.get("blob"));
+                if (blob.get("parts") instanceof Number n) parts = Math.min(n.intValue(), SnapshotService.MAX_PARTS);
+            }
+            try {
+                all.writeBytes(Base64.getDecoder().decode(String.valueOf(part.get("data"))));
+            } catch (IllegalArgumentException e) {
+                break; // the check below fails
+            }
+        }
+        byte[] bytes = all.toByteArray();
+        if (!(blob.get("size") instanceof Number size) || size.longValue() != bytes.length
+                || !SnapshotService.sha256(bytes).equals(blob.get("sha256"))) {
+            throw new UiService.UiException(502, version + " did not arrive whole, nothing of it was written: "
+                    + "try again");
+        }
+        return bytes;
+    }
+
+    /**
+     * Writes the bundles of a zip and {@code CHANGES.md} under {@code root/version}. A new folder is made beside and
+     * moved into place once complete, so that a failure leaves no part of it.
+     */
+    private void write(Path root, String version, byte[] bytes, String changes) throws IOException {
+        Map<String, SnapshotService.ZipFile> files = new TreeMap<>();
+        SnapshotService.unzip(bytes).forEach((bundle, content) -> content.forEach((path, file) -> {
+            String name = bundle + (bundle.startsWith("sharedflows/") ? "/sharedflowbundle/" : "/") + path;
+            if (!inBlob(name)) throw new UiService.UiException(422, "Unexpected entry in " + version + ": " + name);
+            files.put(name, file);
+        }));
+        Path folder = root.resolve(version);
+        if (Files.exists(folder)) {
+            if (!Files.isDirectory(folder)) {
+                throw new UiService.UiException(409, version + " is a file in the versions folder");
+            }
+            removeOthers(folder, files.keySet());
+            writeFiles(folder, files, changes);
+            return;
+        }
+        Path staging = Files.createTempDirectory(root, ".pull-");
+        try {
+            // made by createDirectories rather than as a temporary folder, to have the usual permissions
+            Path made = staging.resolve(version);
+            Files.createDirectories(made);
+            writeFiles(made, files, changes);
+            Files.move(made, folder);
+        } finally {
+            try (Stream<Path> walk = Files.walk(staging)) {
+                for (Path left : walk.sorted(Comparator.reverseOrder()).toList()) Files.delete(left);
+            }
+        }
+    }
+
+    /** Removes the files a blob would carry that are not among {@code kept}, and the folders this empties. */
+    private static void removeOthers(Path folder, Set<String> kept) throws IOException {
+        for (Map.Entry<String, Path> file : files(folder).entrySet()) {
+            if (kept.contains(file.getKey())) continue;
+            Files.delete(file.getValue());
+            for (Path dir = file.getValue().getParent(); !dir.equals(folder); dir = dir.getParent()) {
+                try (Stream<Path> inside = Files.list(dir)) {
+                    if (inside.findAny().isPresent()) break;
+                }
+                Files.delete(dir);
+            }
+        }
+    }
+
+    private static void writeFiles(Path folder, Map<String, SnapshotService.ZipFile> files, String changes)
+            throws IOException {
+        for (Map.Entry<String, SnapshotService.ZipFile> file : files.entrySet()) {
+            Path path = folder.resolve(file.getKey()).normalize();
+            if (!path.startsWith(folder)) throw new IOException("Unsafe path in the version: " + file.getKey());
+            Files.createDirectories(path.getParent());
+            Files.write(path, file.getValue().bytes());
+            if (file.getValue().time() != null) Files.setLastModifiedTime(path, file.getValue().time());
+        }
+        // a manifest without the text does not empty the one held here
+        if (!changes.isEmpty()) Files.writeString(folder.resolve("CHANGES.md"), changes);
+    }
+
+    private static Map<String, Object> row(String name, Object order, Object base, String state, Object size,
+                                           Object changes) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("name", name);
+        row.put("order", order instanceof Number n ? n.intValue() : 0);
+        row.put("base", text(base));
+        row.put("state", state);
+        row.put("size", size instanceof Number n ? n.longValue() : 0L);
+        row.put("changes", text(changes));
+        return row;
+    }
+
+    private static String text(Object value) {
+        return value instanceof String s ? s : "";
     }
 
     /** The manifest of the series on the backend, empty when it has none yet. */
