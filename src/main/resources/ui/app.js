@@ -110,6 +110,7 @@ const api = {
   importSnapshot: (id, apply) => request('POST', '/api/snapshots/import?id=' + encodeURIComponent(id) + (apply ? '&apply=true' : '')),
   deleteSnapshot: id => request('POST', '/api/snapshots/delete?id=' + encodeURIComponent(id)),
   versions: () => request('GET', '/api/versions'),
+  versionsDiff: (a, b) => request('GET', '/api/versions/diff?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b)),
   pushVersions: (versions, overwrite) => request('POST', '/api/versions/push', {versions, overwrite}),
   pullVersions: (versions, overwrite) => request('POST', '/api/versions/pull', {versions, overwrite}),
   deleteVersion: version => request('POST', '/api/versions/delete', {version}),
@@ -1203,7 +1204,7 @@ function unifiedDiffView(text) {
   for (const line of text.replace(/\n$/, '').split('\n')) {
     if (line.startsWith('diff --git ')) out.append(h('div', {class: 'file-head'}, line.slice(11).replace(/^a\/(\S+) b\/\S+$/, '$1')));
     else if (/^(index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line)) continue;
-    else if (line.startsWith('@@')) out.append(h('div', {class: 'gap'}, line));
+    else if (line.startsWith('@@') || line.startsWith('Binary files ')) out.append(h('div', {class: 'gap'}, line));
     else if (line.startsWith('+')) out.append(h('div', {class: 'add'}, line.slice(1)));
     else if (line.startsWith('-')) out.append(h('div', {class: 'del'}, line.slice(1)));
     else out.append(h('div', {class: 'same'}, line.slice(1)));
@@ -4373,10 +4374,41 @@ async function versionsView() {
     }));
   grid.querySelector('th').append(all);
   page.append(grid);
+  const held = list.versions.filter(v => v.state !== 'remoteOnly').map(v => v.name);
+  if (held.length > 1) page.append(versionsComparison(held));
   for (const [title, text] of [['Changelog', list.changelog], ['Summary of the versions', list.versionsSummary]]) {
     if (text) page.append(h('details', {style: 'margin-top:16px'}, h('summary', {}, title), markdown(text)));
   }
   return page;
+}
+
+/** Two versions of the versions folder side by side: by default the latest one against the one before it. */
+function versionsComparison(names) {
+  const picker = (label, key, fallback) => {
+    if (!names.includes(versionsState[key])) versionsState[key] = fallback;
+    const select = h('select', {onchange: () => { versionsState[key] = select.value; result.replaceChildren(); }},
+      names.map(name => h('option', {value: name}, name)));
+    select.value = versionsState[key];
+    return h('label', {}, label + ' ', select);
+  };
+  const result = h('div', {});
+  const compare = h('button', {type: 'button', onclick: async () => {
+    const {compareFrom: a, compareTo: b} = versionsState;
+    result.replaceChildren();
+    try {
+      const {diff} = await busy(compare, 'Comparing…', () => api.versionsDiff(a, b));
+      // another pair may have been picked meanwhile
+      if (a !== versionsState.compareFrom || b !== versionsState.compareTo) return;
+      result.replaceChildren(diff ? h('div', {class: 'file'}, unifiedDiffView(diff))
+        : h('p', {class: 'meta'}, 'These two versions are identical.'));
+    } catch (error) {
+      result.replaceChildren(errorBox(error));
+    }
+  }}, 'Compare');
+  const from = picker('From', 'compareFrom', names[names.length - 2]);
+  const to = picker('To', 'compareTo', names[names.length - 1]);
+  return h('div', {style: 'margin-top:16px'}, h('h3', {}, 'Compare two versions'),
+    h('div', {class: 'actions', style: 'align-items:center;margin-bottom:8px'}, from, to, compare), result);
 }
 
 /** Shows the versions again, unless the user went to another page meanwhile. */

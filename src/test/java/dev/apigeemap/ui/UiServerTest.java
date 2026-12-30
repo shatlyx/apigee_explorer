@@ -97,6 +97,26 @@ class UiServerTest {
     }
 
     @Test
+    void twoLocalVersionsAreComparedWithoutABackend() throws Exception {
+        Path root = tmp.resolve("versions");
+        for (String version : List.of("v001-a", "v002-b c")) {
+            Files.createDirectories(root.resolve(version + "/apiproxy"));
+            Files.writeString(root.resolve(version + "/apiproxy/oauth.xml"), "<APIProxy name=\"" + version + "\"/>");
+        }
+        new Settings(EXAMPLES.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
+                List.of(), root.toString()).save(tmp.resolve("settings.json"));
+        restart();
+
+        HttpResponse<String> response = get("/api/versions/diff?a=v001-a&b=v002-b%20c");
+        assertEquals(200, response.statusCode(), response.body());
+        String diff = (String) ((Map<?, ?>) Json.parse(response.body())).get("diff");
+        assertTrue(diff.startsWith("diff --git a/apiproxy/oauth.xml b/apiproxy/oauth.xml\n"), diff);
+
+        assertEquals(404, get("/api/versions/diff?a=v001-a&b=v009").statusCode());
+        assertEquals(404, get("/api/versions/diff").statusCode());
+    }
+
+    @Test
     void versionsAreListedPushedPulledAndDeleted() throws Exception {
         Path root = tmp.resolve("versions");
         Files.createDirectories(root.resolve("v001-a/apiproxy"));

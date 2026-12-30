@@ -139,6 +139,80 @@ class VersionSeriesTest {
     }
 
     @Test
+    void comparesTwoLocalVersionsFileByFile() throws IOException {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("v001-a/CHANGES.md"), "# v001\n");
+        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\">\n<Old/>\n</APIProxy>\n");
+        write(root.resolve("v001-a/apiproxy/policies/gone.xml"), "<Gone/>\n");
+        write(root.resolve("v001-a/apiproxy/same.xml"), "<Same/>\n");
+        write(root.resolve("v001-a/notes.txt"), "not part of the version\n");
+        write(root.resolve("v002-b/CHANGES.md"), "# v002\n");
+        write(root.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\">\n<New/>\n</APIProxy>\n");
+        write(root.resolve("v002-b/apiproxy/same.xml"), "<Same/>\n");
+        write(root.resolve("v002-b/sharedflows/sf-log/sharedflowbundle/sf-log.xml"), "<SharedFlowBundle/>\n");
+
+        String diff = service(root.toString()).diff("v001-a", "v002-b");
+
+        assertEquals(List.of("diff --git a/CHANGES.md b/CHANGES.md",
+                        "diff --git a/apiproxy/oauth.xml b/apiproxy/oauth.xml",
+                        "diff --git a/apiproxy/policies/gone.xml b/apiproxy/policies/gone.xml",
+                        "diff --git a/sharedflows/sf-log/sharedflowbundle/sf-log.xml"
+                                + " b/sharedflows/sf-log/sharedflowbundle/sf-log.xml"),
+                diff.lines().filter(line -> line.startsWith("diff --git ")).toList());
+        assertTrue(diff.contains("\n-<Old/>\n+<New/>\n"), diff);
+        assertTrue(diff.contains("+++ /dev/null\n@@ -1 +0,0 @@\n-<Gone/>\n"), diff);
+        assertTrue(diff.contains("--- /dev/null\n+++ b/sharedflows/sf-log/sharedflowbundle/sf-log.xml\n"), diff);
+        assertTrue(diff.contains("\n+<SharedFlowBundle/>\n"), diff);
+    }
+
+    @Test
+    void findsNoDifferenceBetweenIdenticalVersions() throws IOException {
+        Path root = tmp.resolve("versions");
+        for (String version : List.of("v001-a", "v002-b")) {
+            write(root.resolve(version + "/CHANGES.md"), "# same\n");
+            write(root.resolve(version + "/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\n");
+        }
+        write(root.resolve("v002-b/scratch.txt"), "not part of the version\n");
+
+        assertEquals("", service(root.toString()).diff("v001-a", "v002-b"));
+    }
+
+    @Test
+    void namesBinaryFilesThatDifferWithoutShowingThem() throws IOException {
+        Path root = tmp.resolve("versions");
+        Path a = root.resolve("v001-a/apiproxy/resources/java");
+        Path b = root.resolve("v002-b/apiproxy/resources/java");
+        Files.createDirectories(a);
+        Files.createDirectories(b);
+        Files.write(a.resolve("lib.jar"), new byte[]{'P', 'K', 0, 1});
+        Files.write(b.resolve("lib.jar"), new byte[]{'P', 'K', 0, 2});
+        // no NUL, but not UTF-8 either
+        Files.write(b.resolve("latin.txt"), new byte[]{'a', (byte) 0xe9, '\n'});
+
+        assertEquals("""
+                diff --git a/apiproxy/resources/java/latin.txt b/apiproxy/resources/java/latin.txt
+                Binary files a/apiproxy/resources/java/latin.txt and b/apiproxy/resources/java/latin.txt differ
+                diff --git a/apiproxy/resources/java/lib.jar b/apiproxy/resources/java/lib.jar
+                Binary files a/apiproxy/resources/java/lib.jar and b/apiproxy/resources/java/lib.jar differ
+                """, service(root.toString()).diff("v001-a", "v002-b"));
+    }
+
+    @Test
+    void comparesOnlyVersionsHeldHere() throws IOException {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        VersionSeriesService service = service(root.toString());
+
+        for (String[] pair : new String[][]{{"v001-a", "v009-missing"}, {"v009-missing", "v001-a"}}) {
+            UiService.UiException refused = assertThrows(UiService.UiException.class,
+                    () -> service.diff(pair[0], pair[1]));
+            assertEquals(404, refused.status);
+            assertTrue(refused.getMessage().contains("v009-missing"), refused.getMessage());
+        }
+        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.diff(null, "v001-a")).status);
+    }
+
+    @Test
     void zipsAVersionByteForByte() throws IOException {
         Path folder = tmp.resolve("versions/v001-a");
         Map<String, byte[]> expected = new LinkedHashMap<>();

@@ -263,6 +263,8 @@ public final class UiServer {
                     snapshots.importSnapshot(query.get("id"), "true".equals(query.get("apply"))));
             case "POST /api/snapshots/delete" -> json(exchange, 200, snapshots.delete(query.get("id")));
             case "GET /api/versions" -> json(exchange, 200, versions.list());
+            case "GET /api/versions/diff" -> json(exchange, 200,
+                    Map.of("diff", versions.diff(query.get("a"), query.get("b"))));
             case "POST /api/versions/push" -> {
                 Map<?, ?> request = request(exchange);
                 List<?> confirmed = confirmed(request);

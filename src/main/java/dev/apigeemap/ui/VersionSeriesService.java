@@ -2,11 +2,14 @@ package dev.apigeemap.ui;
 
 import dev.apigeemap.analysis.BundleAnalyzer;
 import dev.apigeemap.analysis.Xml;
+import dev.apigeemap.history.Diffs;
 import dev.apigeemap.protocol.BackendClient;
 import org.w3c.dom.Element;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -20,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -31,6 +35,7 @@ import java.util.zip.ZipOutputStream;
  * an unset, invalid or missing versions root is an empty series. {@link #push} hands a version to the backend: its zip
  * as a blob, and its entry in the manifest of the series. {@link #list} compares the two sides, {@link #pull} writes
  * chosen versions of the backend into the versions root and {@link #delete} removes one from the backend.
+ * {@link #diff} compares two versions held here.
  */
 final class VersionSeriesService {
 
@@ -143,6 +148,60 @@ final class VersionSeriesService {
                     .append(SnapshotService.sha256(Files.readAllBytes(file.getValue()))).append('\n');
         }
         return SnapshotService.sha256(lines.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * The differences from version {@code a} to version {@code b}, both held here, as the text of a git unified diff:
+     * the files of their blobs and {@code CHANGES.md}. A file that is not text is only named. Empty when there is no
+     * difference. Nothing is asked of the backend.
+     */
+    String diff(String a, String b) throws IOException {
+        List<LocalVersion> versions = scan();
+        Map<String, Path> before = compared(held(versions, a).folder());
+        Map<String, Path> after = compared(held(versions, b).folder());
+        Set<String> paths = new TreeSet<>(before.keySet());
+        paths.addAll(after.keySet());
+
+        StringBuilder diff = new StringBuilder();
+        for (String path : paths) {
+            byte[] old = before.containsKey(path) ? Files.readAllBytes(before.get(path)) : null;
+            byte[] now = after.containsKey(path) ? Files.readAllBytes(after.get(path)) : null;
+            // Arrays.equals takes a missing file for one that differs, even from an empty one
+            if (Arrays.equals(old, now)) continue;
+            diff.append("diff --git a/").append(path).append(" b/").append(path).append('\n');
+            String oldText = utf8(old);
+            String nowText = utf8(now);
+            if (old != null && oldText == null || now != null && nowText == null) {
+                diff.append("Binary files a/").append(path).append(" and b/").append(path).append(" differ\n");
+            } else {
+                diff.append(Diffs.unified(path, oldText, nowText));
+            }
+        }
+        return diff.toString();
+    }
+
+    private static LocalVersion held(List<LocalVersion> versions, String name) {
+        return versions.stream().filter(v -> v.name().equals(name)).findFirst()
+                .orElseThrow(() -> new UiService.UiException(404, "No such version in the versions folder: " + name));
+    }
+
+    /** What {@link #diff} compares of a version folder: the files of its blob, and the text that travels beside it. */
+    private static Map<String, Path> compared(Path versionFolder) throws IOException {
+        Map<String, Path> files = files(versionFolder);
+        Path changes = versionFolder.resolve("CHANGES.md");
+        if (Files.isRegularFile(changes)) files.put("CHANGES.md", changes);
+        return files;
+    }
+
+    /** The bytes as text, or null when there are none or they are those of a binary file. */
+    private static String utf8(byte[] bytes) {
+        if (bytes == null) return null;
+        try {
+            String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+            return text.indexOf('\0') < 0 ? text : null;
+        } catch (CharacterCodingException e) {
+            return null;
+        }
     }
 
     /** The files of the blob of a version folder by their path inside it, with {@code /}, in the order of the paths. */
