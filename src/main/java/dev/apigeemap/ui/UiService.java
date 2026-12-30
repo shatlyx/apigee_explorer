@@ -238,8 +238,8 @@ final class UiService {
         PathCheck versions = folder("versions folder", s.versionsRoot(), "");
         if (versions.exists()) {
             try {
-                int count = new VersionSeriesService(this).scan().size();
-                versions = new PathCheck(versions.path(), true, count + " version(s) found");
+                int count = new VersionSeriesService(this).seriesNames().size();
+                versions = new PathCheck(versions.path(), true, count + " proxy series found");
             } catch (IOException | RuntimeException e) {
                 versions = new PathCheck(versions.path(), false, e.getMessage());
             }

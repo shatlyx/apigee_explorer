@@ -100,27 +100,30 @@ class UiServerTest {
     void twoLocalVersionsAreComparedWithoutABackend() throws Exception {
         Path root = tmp.resolve("versions");
         for (String version : List.of("v001-a", "v002-b c")) {
-            Files.createDirectories(root.resolve(version + "/apiproxy"));
-            Files.writeString(root.resolve(version + "/apiproxy/oauth.xml"), "<APIProxy name=\"" + version + "\"/>");
+            Files.createDirectories(root.resolve("oauth/" + version + "/apiproxy"));
+            Files.writeString(root.resolve("oauth/" + version + "/apiproxy/oauth.xml"),
+                    "<APIProxy name=\"" + version + "\"/>");
         }
         new Settings(EXAMPLES.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
                 List.of(), root.toString()).save(tmp.resolve("settings.json"));
         restart();
 
-        HttpResponse<String> response = get("/api/versions/diff?a=v001-a&b=v002-b%20c");
+        HttpResponse<String> response = get("/api/versions/diff?series=oauth&a=v001-a&b=v002-b%20c");
         assertEquals(200, response.statusCode(), response.body());
         String diff = (String) ((Map<?, ?>) Json.parse(response.body())).get("diff");
         assertTrue(diff.startsWith("diff --git a/apiproxy/oauth.xml b/apiproxy/oauth.xml\n"), diff);
 
-        assertEquals(404, get("/api/versions/diff?a=v001-a&b=v009").statusCode());
-        assertEquals(404, get("/api/versions/diff").statusCode());
+        assertEquals(404, get("/api/versions/diff?series=oauth&a=v001-a&b=v009").statusCode());
+        assertEquals(400, get("/api/versions/diff?a=v001-a&b=v002-b").statusCode(), "no series named");
+        assertEquals(422, get("/api/versions/diff?series=..&a=v001-a&b=v002-b").statusCode(), "unsafe series");
     }
 
     @Test
     void versionsAreListedPushedPulledAndDeleted() throws Exception {
         Path root = tmp.resolve("versions");
-        Files.createDirectories(root.resolve("v001-a/apiproxy"));
-        Files.writeString(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        Path series = root.resolve("oauth");
+        Files.createDirectories(series.resolve("v001-a/apiproxy"));
+        Files.writeString(series.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         new Settings(EXAMPLES.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
                 List.of(), root.toString()).save(tmp.resolve("settings.json"));
         KeyPair keys = Keys.generate();
@@ -132,18 +135,21 @@ class UiServerTest {
             restart();
             assertEquals(200, send("PUT", "/api/token", "{\"token\": \"t\"}", true).statusCode());
 
-            HttpResponse<String> response = get("/api/versions");
+            HttpResponse<String> response = get("/api/versions?series=oauth");
             assertEquals(200, response.statusCode(), response.body());
             Map<?, ?> listed = (Map<?, ?>) Json.parse(response.body());
             assertEquals("oauth", listed.get("series"));
             assertEquals(List.of("v001-a localOnly", "v002-b remoteOnly"), ((List<?>) listed.get("versions")).stream()
                     .map(v -> ((Map<?, ?>) v).get("name") + " " + ((Map<?, ?>) v).get("state")).toList());
             assertEquals(List.of("seriesManifestGet"), types);
+            assertEquals(400, get("/api/versions").statusCode(), "no series named");
 
-            String chosen = "{\"versions\": [\"v001-a\"]}";
+            String chosen = "{\"series\": \"oauth\", \"versions\": [\"v001-a\"]}";
             assertEquals(403, send("POST", "/api/versions/push", chosen, false).statusCode());
             for (String path : List.of("/api/versions/push", "/api/versions/pull", "/api/versions/delete")) {
-                for (String body : List.of("{}", "[]", "{\"versions\": [], \"version\": \"\"}")) {
+                // missing/empty body, and a body that names versions but no series
+                for (String body : List.of("{}", "[]", "{\"versions\": [], \"version\": \"\"}",
+                        "{\"versions\": [\"v001-a\"], \"version\": \"v001-a\"}")) {
                     assertEquals(400, send("POST", path, body, true).statusCode(), path + " " + body);
                 }
             }
@@ -160,38 +166,38 @@ class UiServerTest {
             assertEquals(409, send("POST", "/api/versions/pull", chosen, true).statusCode());
             assertEquals(List.of(), types);
             response = send("POST", "/api/versions/pull",
-                    "{\"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
+                    "{\"series\": \"oauth\", \"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
             assertEquals(200, response.statusCode(), response.body());
             assertEquals(List.of("v001-a"), ((Map<?, ?>) Json.parse(response.body())).get("written"));
 
             Map<?, ?> checks = (Map<?, ?>) ((Map<?, ?>) Json.parse(get("/api/settings").body())).get("checks");
-            assertEquals("1 version(s) found", ((Map<?, ?>) checks.get("versionsRoot")).get("message"));
+            assertEquals("1 proxy series found", ((Map<?, ?>) checks.get("versionsRoot")).get("message"));
 
             // a folder whose name differs only by case is held here too (renamed in two steps for such a filesystem)
-            Files.move(root.resolve("v001-a"), root.resolve("renaming"));
-            Files.move(root.resolve("renaming"), root.resolve("v001-A"));
+            Files.move(series.resolve("v001-a"), series.resolve("renaming"));
+            Files.move(series.resolve("renaming"), series.resolve("v001-A"));
             types.clear();
             assertEquals(409, send("POST", "/api/versions/pull", chosen, true).statusCode());
             assertEquals(List.of(), types);
             response = send("POST", "/api/versions/pull",
-                    "{\"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
+                    "{\"series\": \"oauth\", \"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
             assertEquals(200, response.statusCode(), response.body());
             // back to one folder named v001-a: a case sensitive filesystem holds both
             List<String> held;
-            try (var children = Files.list(root)) {
+            try (var children = Files.list(series)) {
                 held = children.map(p -> p.getFileName().toString()).toList();
             }
             if (held.contains("v001-a")) {
-                try (var walk = Files.walk(root.resolve("v001-A"))) {
+                try (var walk = Files.walk(series.resolve("v001-A"))) {
                     for (Path left : walk.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(left);
                 }
             } else {
-                Files.move(root.resolve("v001-A"), root.resolve("renaming"));
-                Files.move(root.resolve("renaming"), root.resolve("v001-a"));
+                Files.move(series.resolve("v001-A"), series.resolve("renaming"));
+                Files.move(series.resolve("renaming"), series.resolve("v001-a"));
             }
 
             // the team's copy that differs is replaced only when named as such
-            Files.writeString(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"2\"/>");
+            Files.writeString(series.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"2\"/>");
             types.clear();
             response = send("POST", "/api/versions/push", chosen, true);
             assertEquals(409, response.statusCode(), response.body());
@@ -199,11 +205,11 @@ class UiServerTest {
             assertEquals(List.of("seriesManifestGet"), types, "nothing is sent");
             types.clear();
             response = send("POST", "/api/versions/push",
-                    "{\"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
+                    "{\"series\": \"oauth\", \"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
             assertEquals(200, response.statusCode(), response.body());
             assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesManifestPut"), types);
 
-            response = send("POST", "/api/versions/delete", "{\"version\": \"v002-b\"}", true);
+            response = send("POST", "/api/versions/delete", "{\"series\": \"oauth\", \"version\": \"v002-b\"}", true);
             assertEquals(200, response.statusCode(), response.body());
             assertEquals("oauth", ((Map<?, ?>) Json.parse(response.body())).get("series"));
         } finally {

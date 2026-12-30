@@ -24,7 +24,7 @@ import java.util.Map;
  * @param severities        severity overrides by rule id
  * @param namingPrefixes    accepted policy name prefixes by policy type, replacing the defaults of that type
  * @param falsePositives    findings marked as false positives, one per rule, bundle and location
- * @param versionsRoot      folder holding the vNNN-subject/ versions of a proxy
+ * @param versionsRoot      parent folder holding one subfolder per proxy, each with its vNNN-subject/ versions
  */
 public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String outputDir, List<String> disabledRules,
                        Map<String, String> severities, Map<String, List<String>> namingPrefixes,

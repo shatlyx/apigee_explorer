@@ -262,29 +262,33 @@ public final class UiServer {
             case "POST /api/snapshots/import" -> json(exchange, 200,
                     snapshots.importSnapshot(query.get("id"), "true".equals(query.get("apply"))));
             case "POST /api/snapshots/delete" -> json(exchange, 200, snapshots.delete(query.get("id")));
-            case "GET /api/versions" -> json(exchange, 200, versions.list());
+            case "GET /api/versions" -> json(exchange, 200, versions.list(requiredSeries(query.get("series"))));
             case "GET /api/versions/diff" -> json(exchange, 200,
-                    Map.of("diff", versions.diff(query.get("a"), query.get("b"))));
+                    Map.of("diff", versions.diff(requiredSeries(query.get("series")), query.get("a"), query.get("b"))));
             case "POST /api/versions/push" -> {
                 Map<?, ?> request = request(exchange);
+                String series = requiredSeries(text(request.get("series")));
                 List<?> confirmed = confirmed(request);
                 Object manifest = null;
                 for (String version : versionNames(request.get("versions"))) {
-                    manifest = versions.push(version, confirmed.contains(version)).get("manifest");
+                    manifest = versions.push(series, version, confirmed.contains(version)).get("manifest");
                 }
                 json(exchange, 200, manifest);
             }
             case "POST /api/versions/pull" -> {
                 Map<?, ?> request = request(exchange);
+                String series = requiredSeries(text(request.get("series")));
                 List<String> chosen = versionNames(request.get("versions"));
                 List<?> confirmed = confirmed(request);
-                keepLocal(chosen, confirmed);
-                json(exchange, 200, Map.of("written", versions.pull(chosen, confirmed)));
+                keepLocal(series, chosen, confirmed);
+                json(exchange, 200, Map.of("written", versions.pull(series, chosen, confirmed)));
             }
             case "POST /api/versions/delete" -> {
-                String version = text(request(exchange).get("version"));
+                Map<?, ?> request = request(exchange);
+                String series = requiredSeries(text(request.get("series")));
+                String version = text(request.get("version"));
                 if (version == null || version.isEmpty()) throw new IllegalArgumentException("No version named");
-                json(exchange, 200, versions.delete(version));
+                json(exchange, 200, versions.delete(series, version));
             }
             case "GET /api/documentation" -> json(exchange, 200, documentation.list("true".equals(query.get("refresh"))));
             case "GET /api/documentation/file" -> json(exchange, 200, documentation.read(query.get("path")));
@@ -325,8 +329,8 @@ public final class UiServer {
      * Refuses to pull over a version held here unless it is named in {@code confirmed}: the page may show what was
      * there when it was opened. A name that differs only by case counts as held. Nothing is asked of the backend.
      */
-    private void keepLocal(List<String> chosen, List<?> confirmed) throws IOException {
-        for (VersionSeriesService.LocalVersion local : versions.scan()) {
+    private void keepLocal(String series, List<String> chosen, List<?> confirmed) throws IOException {
+        for (VersionSeriesService.LocalVersion local : versions.scan(series)) {
             for (String version : chosen) {
                 if (version.equalsIgnoreCase(local.name()) && !confirmed.contains(version)) {
                     throw new UiService.UiException(409, local.name()
@@ -340,6 +344,12 @@ public final class UiServer {
     private static Map<?, ?> request(HttpExchange exchange) throws IOException {
         if (Json.parse(body(exchange)) instanceof Map<?, ?> map) return map;
         throw new IllegalArgumentException("The request must be a JSON object");
+    }
+
+    /** The series named by the request, refusing a missing or empty one. */
+    private static String requiredSeries(String series) {
+        if (series == null || series.isEmpty()) throw new IllegalArgumentException("No series named");
+        return series;
     }
 
     /** The versions the user agreed to write over. */

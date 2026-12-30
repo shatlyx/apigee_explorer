@@ -39,6 +39,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VersionSeriesTest {
 
+    /** The series used throughout: a subfolder of the versions root, also the backend key. */
+    private static final String S = "oauth";
+
     @TempDir
     Path tmp;
 
@@ -54,17 +57,18 @@ class VersionSeriesTest {
     }
 
     @Test
-    void readsTheVersionsOrderedByNumber() throws IOException {
+    void readsTheVersionsOfASeriesOrderedByNumber() throws IOException {
         Path root = tmp.resolve("versions");
+        Path series = root.resolve(S);
         String later = "# v100 - later\n- Date: 2026-12-30\n- Based on: v016 (`v016-y`)\n\n## Why\n- Date: not this one\n";
-        write(root.resolve("v100-z/CHANGES.md"), later);
-        write(root.resolve("v016-y/CHANGES.md"), "# v016\r\n- Date: 2026-12-29\r\n- Based on: v015\r\n");
-        write(root.resolve("v015-x/CHANGES.md"), "# v015\n- Based on: v014 (postponed)\n");
-        Files.createDirectories(root.resolve("v017-bare"));
-        Files.createDirectories(root.resolve("notes"));
-        write(root.resolve("v018-a-file"), "not a folder");
+        write(series.resolve("v100-z/CHANGES.md"), later);
+        write(series.resolve("v016-y/CHANGES.md"), "# v016\r\n- Date: 2026-12-29\r\n- Based on: v015\r\n");
+        write(series.resolve("v015-x/CHANGES.md"), "# v015\n- Based on: v014 (postponed)\n");
+        Files.createDirectories(series.resolve("v017-bare"));
+        Files.createDirectories(series.resolve("notes"));
+        write(series.resolve("v018-a-file"), "not a folder");
 
-        List<VersionSeriesService.LocalVersion> versions = service(" " + root + " ").scan();
+        List<VersionSeriesService.LocalVersion> versions = service(" " + root + " ").scan(S);
 
         assertEquals(List.of("v015-x", "v016-y", "v017-bare", "v100-z"),
                 versions.stream().map(VersionSeriesService.LocalVersion::name).toList());
@@ -73,7 +77,7 @@ class VersionSeriesTest {
         assertEquals("", versions.get(0).date());
         assertEquals("v015", versions.get(1).base());
         assertEquals("2026-12-29", versions.get(1).date());
-        assertEquals(root.resolve("v016-y"), versions.get(1).folder());
+        assertEquals(series.resolve("v016-y"), versions.get(1).folder());
         assertEquals("", versions.get(2).base());
         assertEquals("", versions.get(2).changes());
         assertEquals("2026-12-30", versions.get(3).date());
@@ -82,36 +86,38 @@ class VersionSeriesTest {
     }
 
     @Test
-    void readsTheRootDocuments() throws IOException {
-        Path root = tmp.resolve("versions");
-        write(root.resolve("CHANGELOG.md"), "# Changelog\n");
+    void readsTheSeriesDocuments() throws IOException {
+        Path series = tmp.resolve("versions").resolve(S);
+        write(series.resolve("CHANGELOG.md"), "# Changelog\n");
 
-        assertEquals(Map.of("changelog", "# Changelog\n", "versionsSummary", ""), service(root.toString()).roots());
+        assertEquals(Map.of("changelog", "# Changelog\n", "versionsSummary", ""),
+                service(tmp.resolve("versions").toString()).roots(S));
 
-        write(root.resolve("VERSIONS-SUMMARY.md"), "# Summary\n");
-        assertEquals("# Summary\n", service(root.toString()).roots().get("versionsSummary"));
+        write(series.resolve("VERSIONS-SUMMARY.md"), "# Summary\n");
+        assertEquals("# Summary\n", service(tmp.resolve("versions").toString()).roots(S).get("versionsSummary"));
     }
 
     @Test
-    void readsTheRootDocumentsBesideTheVersionsFolder() throws IOException {
-        Path root = tmp.resolve("project/versions");
-        Files.createDirectories(root);
-        write(tmp.resolve("project/CHANGELOG.md"), "# Changelog\n");
-        write(tmp.resolve("project/VERSIONS-SUMMARY.md"), "# Summary\n");
+    void readsTheDocumentsBesideTheSeriesFolderFromTheVersionsRoot() throws IOException {
+        Path root = tmp.resolve("versions");
+        Path series = root.resolve(S);
+        Files.createDirectories(series);
+        write(root.resolve("CHANGELOG.md"), "# Changelog\n");
+        write(root.resolve("VERSIONS-SUMMARY.md"), "# Summary\n");
 
         assertEquals(Map.of("changelog", "# Changelog\n", "versionsSummary", "# Summary\n"),
-                service(root.toString()).roots());
+                service(root.toString()).roots(S));
 
-        write(root.resolve("CHANGELOG.md"), "# Own\n");
-        assertEquals("# Own\n", service(root.toString()).roots().get("changelog"));
+        write(series.resolve("CHANGELOG.md"), "# Own\n");
+        assertEquals("# Own\n", service(root.toString()).roots(S).get("changelog"));
     }
 
     @Test
     void cutsALongBase() throws IOException {
-        Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/CHANGES.md"), "- Based on: " + "x".repeat(250) + "\n");
+        Path series = tmp.resolve("versions").resolve(S);
+        write(series.resolve("v001-a/CHANGES.md"), "- Based on: " + "x".repeat(250) + "\n");
 
-        assertEquals("x".repeat(200), service(root.toString()).scan().getFirst().base());
+        assertEquals("x".repeat(200), service(tmp.resolve("versions").toString()).scan(S).getFirst().base());
     }
 
     @Test
@@ -121,37 +127,48 @@ class VersionSeriesTest {
         for (String root : List.of("", tmp.resolve("missing").toString(), tmp.resolve("a-file").toString(),
                 "not\0a path")) {
             VersionSeriesService service = service(root);
-            assertTrue(service.scan().isEmpty(), root);
-            assertEquals(Map.of("changelog", "", "versionsSummary", ""), service.roots(), root);
-            assertEquals("", service.seriesId(), root);
+            assertTrue(service.scan(S).isEmpty(), root);
+            assertEquals(Map.of("changelog", "", "versionsSummary", ""), service.roots(S), root);
+            assertTrue(service.seriesNames().isEmpty(), root);
         }
     }
 
     @Test
-    void namesTheSeriesAfterTheDeclaredProxy() throws IOException {
+    void listsTheLocalSeriesByName() throws IOException {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v000-old/apiproxy/old.xml"), "<APIProxy name=\"old-name\"/>");
-        write(root.resolve("v001-a/apiproxy/other-file-name.xml"), "<APIProxy name=\"oauth-dev_01\"/>");
-        write(root.resolve("v002-broken/apiproxy/x.xml"), "<not xml");
-        Files.createDirectories(root.resolve("v003-empty"));
+        write(root.resolve("oauth-dev_01/v001-a/apiproxy/x.xml"), "<x/>");
+        write(root.resolve("orders-api/v001-a/apiproxy/x.xml"), "<x/>");
+        Files.createDirectories(root.resolve("empty-series"));          // no vNNN- folder → not a series
+        write(root.resolve("bad name/v001-a/apiproxy/x.xml"), "<x/>");   // invalid name → not a series
+        write(root.resolve("v001-loose/apiproxy/x.xml"), "<x/>");        // a version folder directly in the root
 
-        assertEquals("oauth-dev_01", service(root.toString()).seriesId());
+        assertEquals(List.of("oauth-dev_01", "orders-api"), service(root.toString()).seriesNames());
+    }
+
+    @Test
+    void refusesASeriesNameThatIsNotSafe() throws IOException {
+        VersionSeriesService service = service(tmp.resolve("versions").toString());
+        Files.createDirectories(tmp.resolve("versions"));
+        for (String bad : List.of("..", ".", "a/b", "a\\b", "", "a b", "a\0b", "a*b")) {
+            assertEquals(422, assertThrows(UiService.UiException.class, () -> service.scan(bad), bad).status, bad);
+            assertEquals(422, assertThrows(UiService.UiException.class, () -> service.roots(bad), bad).status, bad);
+        }
     }
 
     @Test
     void comparesTwoLocalVersionsFileByFile() throws IOException {
-        Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/CHANGES.md"), "# v001\n");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\">\n<Old/>\n</APIProxy>\n");
-        write(root.resolve("v001-a/apiproxy/policies/gone.xml"), "<Gone/>\n");
-        write(root.resolve("v001-a/apiproxy/same.xml"), "<Same/>\n");
-        write(root.resolve("v001-a/notes.txt"), "not part of the version\n");
-        write(root.resolve("v002-b/CHANGES.md"), "# v002\n");
-        write(root.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\">\n<New/>\n</APIProxy>\n");
-        write(root.resolve("v002-b/apiproxy/same.xml"), "<Same/>\n");
-        write(root.resolve("v002-b/sharedflows/sf-log/sharedflowbundle/sf-log.xml"), "<SharedFlowBundle/>\n");
+        Path series = tmp.resolve("versions").resolve(S);
+        write(series.resolve("v001-a/CHANGES.md"), "# v001\n");
+        write(series.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\">\n<Old/>\n</APIProxy>\n");
+        write(series.resolve("v001-a/apiproxy/policies/gone.xml"), "<Gone/>\n");
+        write(series.resolve("v001-a/apiproxy/same.xml"), "<Same/>\n");
+        write(series.resolve("v001-a/notes.txt"), "not part of the version\n");
+        write(series.resolve("v002-b/CHANGES.md"), "# v002\n");
+        write(series.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\">\n<New/>\n</APIProxy>\n");
+        write(series.resolve("v002-b/apiproxy/same.xml"), "<Same/>\n");
+        write(series.resolve("v002-b/sharedflows/sf-log/sharedflowbundle/sf-log.xml"), "<SharedFlowBundle/>\n");
 
-        String diff = service(root.toString()).diff("v001-a", "v002-b");
+        String diff = service(tmp.resolve("versions").toString()).diff(S, "v001-a", "v002-b");
 
         assertEquals(List.of("diff --git a/CHANGES.md b/CHANGES.md",
                         "diff --git a/apiproxy/oauth.xml b/apiproxy/oauth.xml",
@@ -167,21 +184,21 @@ class VersionSeriesTest {
 
     @Test
     void findsNoDifferenceBetweenIdenticalVersions() throws IOException {
-        Path root = tmp.resolve("versions");
+        Path series = tmp.resolve("versions").resolve(S);
         for (String version : List.of("v001-a", "v002-b")) {
-            write(root.resolve(version + "/CHANGES.md"), "# same\n");
-            write(root.resolve(version + "/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\n");
+            write(series.resolve(version + "/CHANGES.md"), "# same\n");
+            write(series.resolve(version + "/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\n");
         }
-        write(root.resolve("v002-b/scratch.txt"), "not part of the version\n");
+        write(series.resolve("v002-b/scratch.txt"), "not part of the version\n");
 
-        assertEquals("", service(root.toString()).diff("v001-a", "v002-b"));
+        assertEquals("", service(tmp.resolve("versions").toString()).diff(S, "v001-a", "v002-b"));
     }
 
     @Test
     void namesBinaryFilesThatDifferWithoutShowingThem() throws IOException {
-        Path root = tmp.resolve("versions");
-        Path a = root.resolve("v001-a/apiproxy/resources/java");
-        Path b = root.resolve("v002-b/apiproxy/resources/java");
+        Path series = tmp.resolve("versions").resolve(S);
+        Path a = series.resolve("v001-a/apiproxy/resources/java");
+        Path b = series.resolve("v002-b/apiproxy/resources/java");
         Files.createDirectories(a);
         Files.createDirectories(b);
         Files.write(a.resolve("lib.jar"), new byte[]{'P', 'K', 0, 1});
@@ -194,27 +211,27 @@ class VersionSeriesTest {
                 Binary files a/apiproxy/resources/java/latin.txt and b/apiproxy/resources/java/latin.txt differ
                 diff --git a/apiproxy/resources/java/lib.jar b/apiproxy/resources/java/lib.jar
                 Binary files a/apiproxy/resources/java/lib.jar and b/apiproxy/resources/java/lib.jar differ
-                """, service(root.toString()).diff("v001-a", "v002-b"));
+                """, service(tmp.resolve("versions").toString()).diff(S, "v001-a", "v002-b"));
     }
 
     @Test
     void comparesOnlyVersionsHeldHere() throws IOException {
-        Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        VersionSeriesService service = service(root.toString());
+        Path series = tmp.resolve("versions").resolve(S);
+        write(series.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        VersionSeriesService service = service(tmp.resolve("versions").toString());
 
         for (String[] pair : new String[][]{{"v001-a", "v009-missing"}, {"v009-missing", "v001-a"}}) {
             UiService.UiException refused = assertThrows(UiService.UiException.class,
-                    () -> service.diff(pair[0], pair[1]));
+                    () -> service.diff(S, pair[0], pair[1]));
             assertEquals(404, refused.status);
             assertTrue(refused.getMessage().contains("v009-missing"), refused.getMessage());
         }
-        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.diff(null, "v001-a")).status);
+        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.diff(S, null, "v001-a")).status);
     }
 
     @Test
     void zipsAVersionByteForByte() throws IOException {
-        Path folder = tmp.resolve("versions/v001-a");
+        Path folder = tmp.resolve("versions/oauth/v001-a");
         Map<String, byte[]> expected = new LinkedHashMap<>();
         expected.put("apiproxy/oauth.xml", bytes("<APIProxy name=\"oauth\"/>\n"));
         expected.put("apiproxy/resources/java/lib.jar", new byte[]{0, 1, '\r', '\n', (byte) 0xff});
@@ -275,7 +292,7 @@ class VersionSeriesTest {
 
     @Test
     void refusesAVersionTooLargeToSend() throws IOException {
-        Path folder = tmp.resolve("versions/v001-a");
+        Path folder = tmp.resolve("versions/oauth/v001-a");
         byte[] random = new byte[SnapshotService.PART * SnapshotService.MAX_PARTS + 1];
         new Random(7).nextBytes(random);
         Files.createDirectories(folder.resolve("apiproxy"));
@@ -288,25 +305,26 @@ class VersionSeriesTest {
     @Test
     void pushesAVersionInPartsAndListsItInTheManifest() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("CHANGELOG.md"), "# Changelog\n");
-        write(root.resolve("v002-b/CHANGES.md"), "- Based on: v001\n");
-        write(root.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        Path series = root.resolve(S);
+        write(series.resolve("CHANGELOG.md"), "# Changelog\n");
+        write(series.resolve("v002-b/CHANGES.md"), "- Based on: v001\n");
+        write(series.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         byte[] jar = new byte[SnapshotService.PART + 100];
         new Random(7).nextBytes(jar);
-        Files.write(root.resolve("v002-b/apiproxy/lib.jar"), jar);
-        manifest = new LinkedHashMap<>(Map.of("series", "oauth", "sha256", "s0", "versionsSummary", "theirs",
+        Files.write(series.resolve("v002-b/apiproxy/lib.jar"), jar);
+        manifest = new LinkedHashMap<>(Map.of("series", S, "sha256", "s0", "versionsSummary", "theirs",
                 "versions", List.of(Map.of("name", "v001-a", "order", 1))));
         VersionSeriesService service = pushing(root);
-        byte[] zip = service.zip(root.resolve("v002-b"));
+        byte[] zip = service.zip(series.resolve("v002-b"));
 
-        Map<String, Object> pushed = service.push("v002-b");
+        Map<String, Object> pushed = service.push(S, "v002-b");
 
         assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesBlobPut", "seriesManifestPut"), types);
         assertEquals("v002-b", pushed.get("version"));
         assertEquals(zip.length, pushed.get("size"));
         assertEquals(2, pushed.get("parts"));
         assertArrayEquals(zip, uploaded.toByteArray());
-        assertEquals("oauth", blobEnd.get("series"));
+        assertEquals(S, blobEnd.get("series"));
         assertEquals("v002-b", blobEnd.get("version"));
         assertEquals(SnapshotService.sha256(zip), blobEnd.get("sha256"));
         assertEquals("s0", manifestPut.get("base"));
@@ -318,13 +336,13 @@ class VersionSeriesTest {
         assertEquals("v002-b", entry.get("name"));
         assertEquals("v001", entry.get("base"));
         assertEquals("- Based on: v001\n", entry.get("changes"));
-        assertEquals(service.fingerprint(root.resolve("v002-b")), entry.get("sha256"));
+        assertEquals(service.fingerprint(series.resolve("v002-b")), entry.get("sha256"));
         assertEquals("u1", entry.get("blob"));
         assertEquals((double) zip.length, entry.get("size"));
 
         types.clear();
-        Files.setLastModifiedTime(root.resolve("v002-b/apiproxy/oauth.xml"), FileTime.from(Instant.EPOCH));
-        Map<String, Object> again = service.push("v002-b");
+        Files.setLastModifiedTime(series.resolve("v002-b/apiproxy/oauth.xml"), FileTime.from(Instant.EPOCH));
+        Map<String, Object> again = service.push(S, "v002-b");
         assertEquals(0, again.get("parts"));
         assertEquals((long) zip.length, again.get("size"));
         assertEquals(List.of("seriesManifestGet", "seriesManifestPut"), types, "the backend has this content");
@@ -336,11 +354,11 @@ class VersionSeriesTest {
     @Test
     void doesNotWriteOverAManifestThatChanged() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(root.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
         stale = 1;
 
-        UiService.UiException refused = assertThrows(UiService.UiException.class, () -> service.push("v001-a"));
+        UiService.UiException refused = assertThrows(UiService.UiException.class, () -> service.push(S, "v001-a"));
 
         assertEquals(409, refused.status);
         assertTrue(refused.getMessage().contains("refresh and try again"), refused.getMessage());
@@ -348,33 +366,33 @@ class VersionSeriesTest {
     }
 
     @Test
-    void pushesNothingItCannotName() throws Exception {
+    void pushesNothingForAMissingVersion() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/broken.xml"), "<not xml");
+        write(root.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
 
-        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.push("v009-none")).status);
-        assertEquals(409, assertThrows(UiService.UiException.class, () -> service.push("v001-a")).status);
+        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.push(S, "v009-none")).status);
         assertTrue(types.isEmpty());
     }
 
     @Test
     void listsEachVersionWithItsStateInOneCall() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        write(root.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        write(root.resolve("v003-c/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        Path series = root.resolve(S);
+        write(series.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(series.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(series.resolve("v003-c/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
-        manifest = new LinkedHashMap<>(Map.of("series", "oauth", "changelog", "# C\n", "versions", List.of(
+        manifest = new LinkedHashMap<>(Map.of("series", S, "changelog", "# C\n", "versions", List.of(
                 Map.of("name", "v000-theirs", "order", 0, "base", "none", "size", 12, "changes", "theirs",
                         "sha256", "a".repeat(64)),
-                Map.of("name", "v001-a", "order", 1, "size", 34, "sha256", service.fingerprint(root.resolve("v001-a"))),
+                Map.of("name", "v001-a", "order", 1, "size", 34, "sha256", service.fingerprint(series.resolve("v001-a"))),
                 Map.of("name", "v002-b", "order", 2, "sha256", "b".repeat(64)))));
 
-        Map<String, Object> listed = service.list();
+        Map<String, Object> listed = service.list(S);
 
         assertEquals(List.of("seriesManifestGet"), types);
-        assertEquals("oauth", listed.get("series"));
+        assertEquals(S, listed.get("series"));
         assertEquals("# C\n", listed.get("changelog"));
         assertEquals("", listed.get("versionsSummary"));
         List<?> versions = (List<?>) listed.get("versions");
@@ -384,7 +402,7 @@ class VersionSeriesTest {
         assertEquals(12L, ((Map<?, ?>) versions.get(0)).get("size"));
 
         manifest = null;
-        for (Object v : (List<?>) service.list().get("versions")) {
+        for (Object v : (List<?>) service.list(S).get("versions")) {
             assertEquals("localOnly", ((Map<?, ?>) v).get("state"));
         }
     }
@@ -392,48 +410,50 @@ class VersionSeriesTest {
     @Test
     void pullsAPushedVersionByteForByteIntoAFreshFolder() throws Exception {
         Path mine = tmp.resolve("mine");
+        Path mineSeries = mine.resolve(S);
         Path theirs = tmp.resolve("theirs");
+        Path theirsSeries = theirs.resolve(S);
         Files.createDirectories(theirs);
         write(theirs.resolve("CHANGELOG.md"), "their own\n");
-        write(mine.resolve("CHANGELOG.md"), "# Changelog\n");
-        write(mine.resolve("v016-y/CHANGES.md"), "# v016\n- Based on: v015\n");
-        write(mine.resolve("v016-y/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\n");
-        write(mine.resolve("v016-y/sharedflows/sf-log/sharedflowbundle/sf-log.xml"), "<SharedFlowBundle/>\r\nx\n");
+        write(mineSeries.resolve("v016-y/CHANGES.md"), "# v016\n- Based on: v015\n");
+        write(mineSeries.resolve("v016-y/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\n");
+        write(mineSeries.resolve("v016-y/sharedflows/sf-log/sharedflowbundle/sf-log.xml"), "<SharedFlowBundle/>\r\nx\n");
         byte[] jar = new byte[SnapshotService.PART + 100];
         new Random(7).nextBytes(jar);
-        Files.write(mine.resolve("v016-y/apiproxy/lib.jar"), jar);
+        Files.write(mineSeries.resolve("v016-y/apiproxy/lib.jar"), jar);
         FileTime time = FileTime.from(Instant.parse("2026-12-01T10:00:00Z"));
-        Files.setLastModifiedTime(mine.resolve("v016-y/apiproxy/oauth.xml"), time);
-        pushing(mine).push("v016-y");
+        Files.setLastModifiedTime(mineSeries.resolve("v016-y/apiproxy/oauth.xml"), time);
+        pushing(mine).push(S, "v016-y");
         VersionSeriesService other = workstation(theirs);
         types.clear();
 
-        assertEquals(List.of("v016-y"), other.pull(List.of("v016-y")));
+        assertEquals(List.of("v016-y"), other.pull(S, List.of("v016-y")));
 
-        assertEquals(List.of("seriesList", "seriesManifestGet", "seriesBlobGet", "seriesBlobGet"), types);
+        assertEquals(List.of("seriesManifestGet", "seriesBlobGet", "seriesBlobGet"), types);
         for (String file : List.of("CHANGES.md", "apiproxy/oauth.xml", "apiproxy/lib.jar",
                 "sharedflows/sf-log/sharedflowbundle/sf-log.xml")) {
-            assertArrayEquals(Files.readAllBytes(mine.resolve("v016-y").resolve(file)),
-                    Files.readAllBytes(theirs.resolve("v016-y").resolve(file)), file);
+            assertArrayEquals(Files.readAllBytes(mineSeries.resolve("v016-y").resolve(file)),
+                    Files.readAllBytes(theirsSeries.resolve("v016-y").resolve(file)), file);
         }
-        assertEquals(time, Files.getLastModifiedTime(theirs.resolve("v016-y/apiproxy/oauth.xml")));
+        assertEquals(time, Files.getLastModifiedTime(theirsSeries.resolve("v016-y/apiproxy/oauth.xml")));
         assertEquals("their own\n", Files.readString(theirs.resolve("CHANGELOG.md")));
-        assertFalse(Files.exists(theirs.resolve("VERSIONS-SUMMARY.md")));
-        assertEquals(List.of("CHANGELOG.md", "v016-y"), names(theirs));
+        assertFalse(Files.exists(theirsSeries.resolve("VERSIONS-SUMMARY.md")));
+        assertEquals(List.of("CHANGELOG.md", S), names(theirs));
+        assertEquals(List.of("v016-y"), names(theirsSeries));
 
         types.clear();
-        Map<?, ?> listed = (Map<?, ?>) ((List<?>) other.list().get("versions")).getFirst();
+        Map<?, ?> listed = (Map<?, ?>) ((List<?>) other.list(S).get("versions")).getFirst();
         assertEquals("same", listed.get("state"));
-        assertEquals(List.of("seriesManifestGet"), types, "the pulled version names the series");
+        assertEquals(List.of("seriesManifestGet"), types);
 
         // over a local copy: the files of the blob follow it, the others stay
-        write(theirs.resolve("v016-y/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        write(theirs.resolve("v016-y/apiproxy/policies/extra.xml"), "<x/>");
-        write(theirs.resolve("v016-y/notes.txt"), "mine");
-        other.pull(List.of("v016-y"));
-        assertEquals("<APIProxy name=\"oauth\"/>\n", Files.readString(theirs.resolve("v016-y/apiproxy/oauth.xml")));
-        assertFalse(Files.exists(theirs.resolve("v016-y/apiproxy/policies")));
-        assertEquals("mine", Files.readString(theirs.resolve("v016-y/notes.txt")));
+        write(theirsSeries.resolve("v016-y/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(theirsSeries.resolve("v016-y/apiproxy/policies/extra.xml"), "<x/>");
+        write(theirsSeries.resolve("v016-y/notes.txt"), "mine");
+        other.pull(S, List.of("v016-y"));
+        assertEquals("<APIProxy name=\"oauth\"/>\n", Files.readString(theirsSeries.resolve("v016-y/apiproxy/oauth.xml")));
+        assertFalse(Files.exists(theirsSeries.resolve("v016-y/apiproxy/policies")));
+        assertEquals("mine", Files.readString(theirsSeries.resolve("v016-y/notes.txt")));
     }
 
     @Test
@@ -441,54 +461,71 @@ class VersionSeriesTest {
         Path mine = tmp.resolve("mine");
         Path theirs = tmp.resolve("theirs");
         Files.createDirectories(theirs);
-        write(mine.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        pushing(mine).push("v001-a");
+        write(mine.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        pushing(mine).push(S, "v001-a");
         VersionSeriesService other = workstation(theirs);
         tampered = true;
 
         UiService.UiException refused = assertThrows(UiService.UiException.class,
-                () -> other.pull(List.of("v001-a")));
+                () -> other.pull(S, List.of("v001-a")));
 
         assertEquals(502, refused.status);
         assertTrue(refused.getMessage().contains("v001-a"), refused.getMessage());
-        assertEquals(List.of(), names(theirs));
+        assertEquals(List.of(), names(theirs), "not even the series folder is left behind");
     }
 
     @Test
     void pullsNothingItCannotFetchOrPlace() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(root.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
-        manifest = new LinkedHashMap<>(Map.of("series", "oauth", "versions", List.of(
+        manifest = new LinkedHashMap<>(Map.of("series", S, "versions", List.of(
                 Map.of("name", "v002-b", "order", 2),
                 Map.of("name", "v003-/../../out", "order", 3, "blob", "u1"))));
 
-        assertEquals(409, assertThrows(UiService.UiException.class, () -> service.pull(List.of("v002-b"))).status);
-        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.pull(List.of("v009-none"))).status);
+        assertEquals(409, assertThrows(UiService.UiException.class, () -> service.pull(S, List.of("v002-b"))).status);
+        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.pull(S, List.of("v009-none"))).status);
         assertEquals(422, assertThrows(UiService.UiException.class,
-                () -> service.pull(List.of("v003-/../../out"))).status);
+                () -> service.pull(S, List.of("v003-/../../out"))).status);
         assertFalse(types.contains("seriesBlobGet"));
-        assertEquals(List.of("v001-a"), names(root));
+        assertEquals(List.of("v001-a"), names(root.resolve(S)));
+    }
+
+    @Test
+    void pullsIntoAFreshSeriesFolderBesideAnother() throws Exception {
+        Path mine = tmp.resolve("mine");
+        Path theirs = tmp.resolve("theirs");
+        // the other workstation already has a different series; the pulled one is new to it
+        write(theirs.resolve("other-proxy/v001-keep/apiproxy/x.xml"), "<x/>");
+        write(mine.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        pushing(mine).push(S, "v001-a");
+        VersionSeriesService other = workstation(theirs);
+
+        assertEquals(List.of("v001-a"), other.pull(S, List.of("v001-a")));
+
+        assertEquals(List.of(S, "other-proxy"), names(theirs));
+        assertEquals(List.of("v001-a"), names(theirs.resolve(S)));
+        assertEquals(List.of("v001-keep"), names(theirs.resolve("other-proxy")), "the other series is untouched");
     }
 
     @Test
     void writesOverANameThatDiffersByCaseOnlyWhenAcknowledged() throws Exception {
         Path mine = tmp.resolve("mine");
         Path theirs = tmp.resolve("theirs");
-        write(mine.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        write(theirs.resolve("v001-A/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"mine\"/>");
-        pushing(mine).push("v001-a");
+        write(mine.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(theirs.resolve(S + "/v001-A/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"mine\"/>");
+        pushing(mine).push(S, "v001-a");
         VersionSeriesService other = workstation(theirs);
 
         UiService.UiException refused = assertThrows(UiService.UiException.class,
-                () -> other.pull(List.of("v001-a")));
+                () -> other.pull(S, List.of("v001-a")));
 
         assertEquals(409, refused.status);
         assertTrue(refused.getMessage().contains("v001-A"), refused.getMessage());
-        assertEquals(List.of("v001-A"), names(theirs));
+        assertEquals(List.of("v001-A"), names(theirs.resolve(S)));
         assertEquals("<APIProxy name=\"oauth\" revision=\"mine\"/>",
-                Files.readString(theirs.resolve("v001-A/apiproxy/oauth.xml")));
-        assertEquals(List.of("v001-a"), other.pull(List.of("v001-a"), List.of("v001-a")));
+                Files.readString(theirs.resolve(S + "/v001-A/apiproxy/oauth.xml")));
+        assertEquals(List.of("v001-a"), other.pull(S, List.of("v001-a"), List.of("v001-a")));
     }
 
     @Test
@@ -496,8 +533,8 @@ class VersionSeriesTest {
         Path mine = tmp.resolve("mine");
         Path theirs = tmp.resolve("theirs");
         Files.createDirectories(theirs);
-        write(mine.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
-        pushing(mine).push("v001-a");
+        write(mine.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        pushing(mine).push(S, "v001-a");
         VersionSeriesService other = workstation(theirs);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
@@ -509,46 +546,46 @@ class VersionSeriesTest {
         blobEnd = Map.of("sha256", SnapshotService.sha256(bytes.toByteArray()));
 
         UiService.UiException refused = assertThrows(UiService.UiException.class,
-                () -> other.pull(List.of("v001-a")));
+                () -> other.pull(S, List.of("v001-a")));
 
         assertEquals(422, refused.status);
         assertTrue(refused.getMessage().contains("v001-a"), refused.getMessage());
         assertFalse(refused.getMessage().contains("snapshot"), refused.getMessage());
-        assertEquals(List.of(), names(theirs));
+        assertEquals(List.of(), names(theirs), "not even the series folder is left behind");
     }
 
     @Test
     void refusesANameNoFolderCanTake() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(root.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
         for (String bad : List.of("*", "?", "\"", "<", ">", "|")) {
             String name = "v002-b" + bad;
-            manifest = new LinkedHashMap<>(Map.of("series", "oauth", "versions", List.of(
+            manifest = new LinkedHashMap<>(Map.of("series", S, "versions", List.of(
                     Map.of("name", name, "order", 2, "blob", "u1"))));
             types.clear();
 
             UiService.UiException refused = assertThrows(UiService.UiException.class,
-                    () -> service.pull(List.of(name)), name);
+                    () -> service.pull(S, List.of(name)), name);
 
             assertEquals(422, refused.status, name);
             assertEquals(List.of("seriesManifestGet"), types, name);
         }
-        assertEquals(List.of("v001-a"), names(root));
+        assertEquals(List.of("v001-a"), names(root.resolve(S)));
     }
 
     @Test
     void deletesAVersionInOneCall() throws Exception {
         Path root = tmp.resolve("versions");
-        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(root.resolve(S + "/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
 
-        Map<String, Object> manifestAfter = service.delete("v001-a");
+        Map<String, Object> manifestAfter = service.delete(S, "v001-a");
 
         assertEquals(List.of("seriesDelete"), types);
-        assertEquals("oauth", manifestAfter.get("series"));
+        assertEquals(S, manifestAfter.get("series"));
         assertEquals(List.of(), manifestAfter.get("versions"));
-        assertTrue(Files.exists(root.resolve("v001-a")), "the local folder stays");
+        assertTrue(Files.exists(root.resolve(S + "/v001-a")), "the local folder stays");
     }
 
     private static List<String> names(Path folder) throws IOException {
@@ -631,7 +668,7 @@ class VersionSeriesTest {
                 manifestPut = body;
                 if (stale > 0) {
                     stale--;
-                    manifest = new LinkedHashMap<>(Map.of("series", "oauth", "sha256", "other",
+                    manifest = new LinkedHashMap<>(Map.of("series", S, "sha256", "other",
                             "versions", List.of(Map.of("name", "v000-theirs", "order", 0))));
                     failure = "The series changed since you read it: get it again";
                 } else {
@@ -642,7 +679,7 @@ class VersionSeriesTest {
                     answer = Map.of("manifest", written);
                 }
             }
-            case "seriesList" -> answer = Map.of("series", List.of(Map.of("series", "oauth")));
+            case "seriesList" -> answer = Map.of("series", List.of(Map.of("series", S)));
             case "seriesBlobGet" -> {
                 byte[] all = uploaded.toByteArray();
                 int index = ((Number) body.get("index")).intValue();

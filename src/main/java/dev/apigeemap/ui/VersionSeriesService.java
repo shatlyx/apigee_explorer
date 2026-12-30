@@ -1,10 +1,8 @@
 package dev.apigeemap.ui;
 
-import dev.apigeemap.analysis.BundleAnalyzer;
 import dev.apigeemap.analysis.Xml;
 import dev.apigeemap.history.Diffs;
 import dev.apigeemap.protocol.BackendClient;
-import org.w3c.dom.Element;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -40,6 +38,8 @@ import java.util.zip.ZipOutputStream;
 final class VersionSeriesService {
 
     private static final Pattern FOLDER = Pattern.compile("^v(\\d{1,9})-.*");
+    /** A safe series name: the backend's own rule, and never a directory shorthand. */
+    private static final Pattern SERIES = Pattern.compile("^[A-Za-z0-9._-]+$");
     /** The longest {@code base} the backend accepts. */
     private static final int MAX_BASE = 200;
     /** The longest {@code changes} of a version, and the longest document of a series, the backend accepts. */
@@ -63,9 +63,9 @@ final class VersionSeriesService {
         this.service = service;
     }
 
-    /** The versions of the versions root, ordered by their number. */
-    List<LocalVersion> scan() throws IOException {
-        Path root = root();
+    /** The versions of a series (a subfolder of the versions root), ordered by their number. */
+    List<LocalVersion> scan(String series) throws IOException {
+        Path root = root(series);
         if (root == null) return List.of();
         List<Path> folders;
         try (Stream<Path> children = Files.list(root)) {
@@ -85,31 +85,36 @@ final class VersionSeriesService {
     }
 
     /**
-     * The documents of the series: {@code changelog} and {@code versionsSummary}, each read from the versions root,
-     * else from its parent folder; empty when absent.
+     * The documents of a series: {@code changelog} and {@code versionsSummary}, each read from the series folder,
+     * else from the versions root (its parent); empty when absent.
      */
-    Map<String, String> roots() throws IOException {
-        Path root = root();
+    Map<String, String> roots(String series) throws IOException {
+        Path root = root(series);
         Map<String, String> documents = new LinkedHashMap<>();
         documents.put("changelog", document(root, "CHANGELOG.md"));
         documents.put("versionsSummary", document(root, "VERSIONS-SUMMARY.md"));
         return documents;
     }
 
-    /** The name the proxy declares in the latest version that can be read, empty when none does. */
-    String seriesId() throws IOException {
-        for (LocalVersion version : scan().reversed()) {
-            Path bundle = version.folder().resolve("apiproxy");
-            if (!Files.isDirectory(bundle)) continue;
-            try {
-                Element descriptor = BundleAnalyzer.descriptor(bundle);
-                String name = Xml.attr(descriptor, "name");
-                if (name != null) return name;
-            } catch (IOException | RuntimeException e) {
-                // a version whose descriptor cannot be read does not name the series
+    /** The series held here: the subfolders of the versions root with a safe name that hold at least one version. */
+    List<String> seriesNames() throws IOException {
+        Path parent = versionsRoot();
+        if (parent == null) return List.of();
+        List<String> names = new ArrayList<>();
+        try (Stream<Path> children = Files.list(parent)) {
+            for (Path child : children.filter(Files::isDirectory).toList()) {
+                String name = child.getFileName().toString();
+                if (!SERIES.matcher(name).matches() || name.equals(".") || name.equals("..")) continue;
+                try (Stream<Path> inside = Files.list(child)) {
+                    if (inside.filter(Files::isDirectory)
+                            .anyMatch(f -> FOLDER.matcher(f.getFileName().toString()).matches())) {
+                        names.add(name);
+                    }
+                }
             }
         }
-        return "";
+        names.sort(Comparator.naturalOrder());
+        return names;
     }
 
     /**
@@ -155,8 +160,8 @@ final class VersionSeriesService {
      * the files of their blobs and {@code CHANGES.md}. A file that is not text is only named. Empty when there is no
      * difference. Nothing is asked of the backend.
      */
-    String diff(String a, String b) throws IOException {
-        List<LocalVersion> versions = scan();
+    String diff(String series, String a, String b) throws IOException {
+        List<LocalVersion> versions = scan(series);
         Map<String, Path> before = compared(held(versions, a).folder());
         Map<String, Path> after = compared(held(versions, b).folder());
         Set<String> paths = new TreeSet<>(before.keySet());
@@ -225,9 +230,9 @@ final class VersionSeriesService {
                 && SnapshotService.sent(parts[3]);
     }
 
-    /** {@link #push(String, boolean)} that replaces no copy differing from the one held here. */
-    Map<String, Object> push(String version) throws IOException {
-        return push(version, false);
+    /** {@link #push(String, String, boolean)} that replaces no copy differing from the one held here. */
+    Map<String, Object> push(String series, String version) throws IOException {
+        return push(series, version, false);
     }
 
     /**
@@ -237,14 +242,9 @@ final class VersionSeriesService {
      * to be asked again by the user. Nor is a copy of the version that differs replaced without {@code overwrite}:
      * 409, before anything is sent.
      */
-    Map<String, Object> push(String version, boolean overwrite) throws IOException {
-        LocalVersion local = scan().stream().filter(v -> v.name().equals(version)).findFirst()
+    Map<String, Object> push(String series, String version, boolean overwrite) throws IOException {
+        LocalVersion local = scan(series).stream().filter(v -> v.name().equals(version)).findFirst()
                 .orElseThrow(() -> new UiService.UiException(404, "No such version in the versions folder"));
-        String series = seriesId();
-        if (series.isEmpty()) {
-            throw new UiService.UiException(409, "No version declares a proxy name: it names the series, so nothing "
-                    + "can be sent without it");
-        }
         String fingerprint = fingerprint(local.folder());
 
         BackendClient backend = service.backend();
@@ -302,11 +302,10 @@ final class VersionSeriesService {
      * {@code remoteOnly}, {@code same} or {@code differs}; {@code size} is that of the blob the manifest lists, 0 when
      * there is none.
      */
-    Map<String, Object> list() throws IOException {
-        List<LocalVersion> local = scan();
+    Map<String, Object> list(String series) throws IOException {
+        List<LocalVersion> local = scan(series);
         BackendClient backend = service.backend();
-        String series = series(backend);
-        Map<?, ?> current = series.isEmpty() ? Map.of() : manifest(backend, series);
+        Map<?, ?> current = manifest(backend, series);
         Map<String, Map<?, ?>> remote = new LinkedHashMap<>();
         for (Map<?, ?> entry : versions(current)) remote.put(String.valueOf(entry.get("name")), entry);
 
@@ -338,14 +337,9 @@ final class VersionSeriesService {
      * differs only by case from a chosen version is not written over unless that version is in {@code confirmed}:
      * 409, since a filesystem that ignores case takes both names for one folder.
      */
-    List<String> pull(List<String> versions, List<?> confirmed) throws IOException {
-        Path root = root();
-        if (root == null) {
-            throw new UiService.UiException(409, "Set an existing versions folder in Settings first");
-        }
+    List<String> pull(String series, List<String> versions, List<?> confirmed) throws IOException {
+        Path root = requireSeriesRoot(series);
         BackendClient backend = service.backend();
-        String series = series(backend);
-        if (series.isEmpty()) throw new UiService.UiException(404, "The backend holds no series");
         Map<String, Map<?, ?>> listed = new LinkedHashMap<>();
         for (Map<?, ?> entry : versions(manifest(backend, series))) {
             listed.put(String.valueOf(entry.get("name")), entry);
@@ -374,16 +368,15 @@ final class VersionSeriesService {
         return written;
     }
 
-    /** {@link #pull(List, List)} with nothing confirmed. */
-    List<String> pull(List<String> versions) throws IOException {
-        return pull(versions, List.of());
+    /** {@link #pull(String, List, List)} with nothing confirmed. */
+    List<String> pull(String series, List<String> versions) throws IOException {
+        return pull(series, versions, List.of());
     }
 
     /** Removes a version from the backend, not from here, and gives the manifest left. */
-    Map<String, Object> delete(String version) throws IOException {
+    Map<String, Object> delete(String series, String version) throws IOException {
+        requireSeriesName(series);
         BackendClient backend = service.backend();
-        String series = series(backend);
-        if (series.isEmpty()) throw new UiService.UiException(404, "The backend holds no series");
         Map<?, ?> answer;
         try {
             answer = map(backend.call("seriesDelete", Map.of("series", series, "version", version)));
@@ -395,26 +388,12 @@ final class VersionSeriesService {
         return manifest;
     }
 
-    /**
-     * The series of the versions held here. A workstation that holds none yet takes the one of the backend, which
-     * costs a call of its own; empty when the backend has none.
-     */
-    private String series(BackendClient backend) throws IOException {
-        String local = seriesId();
-        if (!local.isEmpty()) return local;
-        List<String> known = new ArrayList<>();
-        try {
-            if (map(backend.call("seriesList", Map.of())).get("series") instanceof List<?> all) {
-                for (Object item : all) known.add(String.valueOf(map(item).get("series")));
-            }
-        } catch (IOException e) {
-            throw failure(e);
+    /** Refuses a series name that is not safe to use as a backend key and a folder name. */
+    private static String requireSeriesName(String series) {
+        if (series == null || !SERIES.matcher(series).matches() || series.equals(".") || series.equals("..")) {
+            throw new UiService.UiException(422, "Not the name of a proxy series: " + series);
         }
-        if (known.size() > 1) {
-            throw new UiService.UiException(409, "The backend holds several series (" + String.join(", ", known)
-                    + "): put one version of the wanted one in the versions folder first");
-        }
-        return known.isEmpty() ? "" : known.getFirst();
+        return series;
     }
 
     /** The zip of a version, part after part, checked against the size and hash of its blob. */
@@ -449,6 +428,7 @@ final class VersionSeriesService {
     }
 
     private static void keepOtherCase(Path root, String version) throws IOException {
+        if (!Files.isDirectory(root)) return;   // a series folder not made yet can hold no twin
         try (Stream<Path> children = Files.list(root)) {
             String other = children.map(child -> child.getFileName().toString())
                     .filter(name -> name.equalsIgnoreCase(version) && !name.equals(version))
@@ -480,6 +460,7 @@ final class VersionSeriesService {
             writeFiles(folder, files, changes);
             return;
         }
+        Files.createDirectories(root);   // a series pulled onto a workstation that did not have it yet
         Path staging = Files.createTempDirectory(root, ".pull-");
         try {
             // made by createDirectories rather than as a temporary folder, to have the usual permissions
@@ -602,7 +583,7 @@ final class VersionSeriesService {
         body.put("series", series);
         if (current.get("sha256") instanceof String base) body.put("base", base);
         body.put("versions", versions);
-        roots().forEach((name, text) -> {
+        roots(series).forEach((name, text) -> {
             Object document = text.isEmpty() ? current.get(name) : cut(text, MAX_DOCUMENT);
             if (document != null) body.put(name, document);
         });
@@ -627,8 +608,8 @@ final class VersionSeriesService {
         return new UiService.UiException(502, String.valueOf(e.getMessage()));
     }
 
-    /** The versions root of the settings, or null when it is not set, not a path or not a folder. */
-    private Path root() {
+    /** The versions root of the settings (the parent folder), or null when it is unset, not a path or not a folder. */
+    private Path versionsRoot() {
         String configured = service.settings().versionsRoot();
         if (configured.isEmpty()) return null;
         try {
@@ -637,6 +618,26 @@ final class VersionSeriesService {
         } catch (InvalidPathException e) {
             return null;
         }
+    }
+
+    /**
+     * The folder of a series, {@code versionsRoot/<series>}, or null when the versions root is unset/invalid or that
+     * subfolder does not exist. Refuses an unsafe series name (422).
+     */
+    private Path root(String series) {
+        requireSeriesName(series);
+        Path parent = versionsRoot();
+        if (parent == null) return null;
+        Path folder = parent.resolve(series);
+        return Files.isDirectory(folder) ? folder : null;
+    }
+
+    /** The folder a pull writes into, whether or not it exists yet; the versions root must itself be a folder. */
+    private Path requireSeriesRoot(String series) {
+        requireSeriesName(series);
+        Path parent = versionsRoot();
+        if (parent == null) throw new UiService.UiException(409, "Set an existing versions folder in Settings first");
+        return parent.resolve(series);
     }
 
     private static String document(Path root, String name) throws IOException {
