@@ -2,31 +2,42 @@ package dev.apigeemap.ui;
 
 import dev.apigeemap.analysis.BundleAnalyzer;
 import dev.apigeemap.analysis.Xml;
+import dev.apigeemap.protocol.BackendClient;
 import org.w3c.dom.Element;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * The local series of proxy versions: the {@code vNNN-<subject>/} folders of the versions root of the settings. Only
- * reads files; an unset, invalid or missing versions root is an empty series.
+ * reads files; an unset, invalid or missing versions root is an empty series. {@link #push} hands a version to the
+ * backend: its zip as a blob, and its entry in the manifest of the series.
  */
 final class VersionSeriesService {
 
     private static final Pattern FOLDER = Pattern.compile("^v(\\d{1,9})-.*");
     /** The longest {@code base} the backend accepts. */
     private static final int MAX_BASE = 200;
+    /** The longest {@code changes} of a version, and the longest document of a series, the backend accepts. */
+    private static final int MAX_CHANGES = 50_000;
+    private static final int MAX_DOCUMENT = 300_000;
 
     /**
      * One version folder.
@@ -92,6 +103,175 @@ final class VersionSeriesService {
             }
         }
         return "";
+    }
+
+    /**
+     * The zip of one version folder, every byte as on disk: {@code apiproxy/} and
+     * {@code sharedflows/<name>/sharedflowbundle/} as in a snapshot, and the files of the version folder itself
+     * ({@code CHANGES.md}). The same files with the same dates make the same zip.
+     */
+    byte[] zip(Path versionFolder) throws IOException {
+        Map<String, Path> entries = new TreeMap<>();
+        try (Stream<Path> walk = Files.walk(versionFolder)) {
+            walk.filter(Files::isRegularFile).forEach(file -> {
+                String path = Xml.relativePath(versionFolder, file);
+                if (zipped(path)) entries.put(path, file);
+            });
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(out)) {
+            for (Map.Entry<String, Path> file : entries.entrySet()) {
+                ZipEntry entry = new ZipEntry(file.getKey());
+                entry.setLastModifiedTime(Files.getLastModifiedTime(file.getValue()));
+                zip.putNextEntry(entry);
+                Files.copy(file.getValue(), zip);
+                zip.closeEntry();
+            }
+        }
+        if (out.size() > (long) SnapshotService.PART * SnapshotService.MAX_PARTS) {
+            throw new UiService.UiException(413, "This version makes a zip of " + out.size() / (1024 * 1024)
+                    + " MiB: a version takes " + SnapshotService.PART * SnapshotService.MAX_PARTS / (1024 * 1024)
+                    + " MiB at most");
+        }
+        return out.toByteArray();
+    }
+
+    /** Whether a file of a version folder (its path inside the folder, with {@code /}) goes in the zip. */
+    private static boolean zipped(String path) {
+        String[] parts = path.split("/", 4);
+        if (parts.length == 1) return SnapshotService.sent(path);
+        if (parts[0].equals("apiproxy")) return SnapshotService.sent(path.substring(parts[0].length() + 1));
+        return parts.length == 4 && parts[0].equals("sharedflows") && parts[2].equals("sharedflowbundle")
+                && SnapshotService.sent(parts[3]);
+    }
+
+    /**
+     * Sends a version and lists it in the manifest of the series: {@code {version, size, parts, manifest}},
+     * {@code parts} being the parts sent, 0 when the manifest already listed these very bytes. A manifest changed by
+     * another workstation meanwhile is read again, once.
+     */
+    Map<String, Object> push(String version) throws IOException {
+        LocalVersion local = scan().stream().filter(v -> v.name().equals(version)).findFirst()
+                .orElseThrow(() -> new UiService.UiException(404, "No such version in the versions folder"));
+        String series = seriesId();
+        if (series.isEmpty()) {
+            throw new UiService.UiException(409, "No version declares a proxy name: it names the series, so nothing "
+                    + "can be sent without it");
+        }
+        byte[] bytes = zip(local.folder());
+        String sha256 = SnapshotService.sha256(bytes);
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("name", local.name());
+        entry.put("order", local.order());
+        entry.put("base", local.base());
+        entry.put("size", bytes.length);
+        entry.put("sha256", sha256);
+        entry.put("changes", cut(local.changes(), MAX_CHANGES));
+
+        BackendClient backend = service.backend();
+        Map<?, ?> current = manifest(backend, series);
+        int sent = 0;
+        Map<?, ?> written;
+        for (boolean again = false; ; again = true) {
+            if (sent == 0 && !holds(current, version, sha256)) sent = putBlob(backend, series, version, bytes);
+            try {
+                written = map(backend.call("seriesManifestPut", updated(current, series, entry)));
+                break;
+            } catch (IOException e) {
+                // the backend refuses a write made on a manifest that is no longer the one it keeps
+                if (again || !String.valueOf(e.getMessage()).contains("since you read it")) throw failure(e);
+                current = manifest(backend, series);
+            }
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("version", version);
+        result.put("size", bytes.length);
+        result.put("parts", sent);
+        result.put("manifest", written.get("manifest"));
+        return result;
+    }
+
+    /** The manifest of the series on the backend, empty when it has none yet. */
+    private static Map<?, ?> manifest(BackendClient backend, String series) {
+        try {
+            return map(map(backend.call("seriesManifestGet", Map.of("series", series))).get("manifest"));
+        } catch (IOException e) {
+            if (String.valueOf(e.getMessage()).contains("No such series")) return Map.of();
+            throw failure(e);
+        }
+    }
+
+    private static boolean holds(Map<?, ?> manifest, String version, String sha256) {
+        return versions(manifest).stream()
+                .anyMatch(v -> version.equals(v.get("name")) && sha256.equals(v.get("sha256")));
+    }
+
+    /** Sends the zip of a version part after part, as a snapshot goes, and tells how many parts it made. */
+    private static int putBlob(BackendClient backend, String series, String version, byte[] bytes) {
+        int part = SnapshotService.PART;
+        int parts = Math.max(1, (bytes.length + part - 1) / part);
+        String upload = null;
+        for (int i = 0; i < parts; i++) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            if (upload != null) body.put("upload", upload);
+            body.put("index", i);
+            body.put("parts", parts);
+            body.put("data", Base64.getEncoder().encodeToString(
+                    Arrays.copyOfRange(bytes, i * part, Math.min(bytes.length, (i + 1) * part))));
+            if (i == parts - 1) {
+                body.put("series", series);
+                body.put("version", version);
+                body.put("size", bytes.length);
+                body.put("sha256", SnapshotService.sha256(bytes));
+            }
+            Map<?, ?> answer;
+            try {
+                answer = map(backend.call("seriesBlobPut", body));
+            } catch (IOException e) {
+                throw failure(e);
+            }
+            if (upload == null && answer.get("upload") instanceof String started) upload = started;
+        }
+        return parts;
+    }
+
+    /**
+     * The write that puts {@code entry} in the manifest read: the other versions as they are, and the documents of the
+     * series held here, else those of the manifest.
+     */
+    private Map<String, Object> updated(Map<?, ?> current, String series, Map<String, Object> entry) throws IOException {
+        List<Map<?, ?>> versions = new ArrayList<>(versions(current));
+        versions.removeIf(v -> entry.get("name").equals(v.get("name")));
+        versions.add(entry);
+        versions.sort(Comparator.comparingInt((Map<?, ?> v) -> ((Number) v.get("order")).intValue())
+                .thenComparing(v -> String.valueOf(v.get("name"))));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("series", series);
+        if (current.get("sha256") instanceof String base) body.put("base", base);
+        body.put("versions", versions);
+        roots().forEach((name, text) -> {
+            Object document = text.isEmpty() ? current.get(name) : cut(text, MAX_DOCUMENT);
+            if (document != null) body.put(name, document);
+        });
+        return body;
+    }
+
+    private static List<Map<?, ?>> versions(Map<?, ?> manifest) {
+        List<Map<?, ?>> versions = new ArrayList<>();
+        if (manifest.get("versions") instanceof List<?> listed) {
+            for (Object item : listed) versions.add(map(item));
+        }
+        return versions;
+    }
+
+    private static Map<?, ?> map(Object value) {
+        if (value instanceof Map<?, ?> m) return m;
+        throw new UiService.UiException(502, "Unexpected answer from the backend");
+    }
+
+    private static UiService.UiException failure(IOException e) {
+        BackendClient.report(e, System.err);
+        return new UiService.UiException(502, String.valueOf(e.getMessage()));
     }
 
     /** The versions root of the settings, or null when it is not set, not a path or not a folder. */

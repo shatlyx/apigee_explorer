@@ -1,15 +1,38 @@
 package dev.apigeemap.ui;
 
+import com.sun.net.httpserver.HttpServer;
+import dev.apigeemap.protocol.Envelope;
+import dev.apigeemap.protocol.Json;
+import dev.apigeemap.protocol.Keys;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.security.KeyPair;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VersionSeriesTest {
@@ -111,5 +134,221 @@ class VersionSeriesTest {
         Files.createDirectories(root.resolve("v003-empty"));
 
         assertEquals("oauth-dev_01", service(root.toString()).seriesId());
+    }
+
+    @Test
+    void zipsAVersionByteForByte() throws IOException {
+        Path folder = tmp.resolve("versions/v001-a");
+        Map<String, byte[]> expected = new LinkedHashMap<>();
+        expected.put("CHANGES.md", bytes("# v001\r\n- Date: 2026-12-30\r\n"));
+        expected.put("apiproxy/oauth.xml", bytes("<APIProxy name=\"oauth\"/>\n"));
+        expected.put("apiproxy/resources/java/lib.jar", new byte[]{0, 1, '\r', '\n', (byte) 0xff});
+        expected.put("apiproxy/resources/node/node_modules/a/index.js", bytes("a\n"));
+        expected.put("sharedflows/sf-log/sharedflowbundle/sf-log.xml", bytes("<SharedFlowBundle name=\"sf-log\"/>\n"));
+        for (Map.Entry<String, byte[]> file : expected.entrySet()) {
+            Path path = folder.resolve(file.getKey());
+            Files.createDirectories(path.getParent());
+            Files.write(path, file.getValue());
+            Files.setLastModifiedTime(path, FileTime.from(Instant.parse("2026-12-01T10:00:00Z")));
+        }
+        for (String left : List.of(".DS_Store", "apiproxy/.DS_Store", "apiproxy/tests/target/report.html",
+                "sharedflows/sf-log/sharedflowbundle/node_modules/x.js", "sharedflows/sf-log/notes.txt",
+                "scratch/notes.txt")) {
+            write(folder.resolve(left), "not sent");
+        }
+        VersionSeriesService service = service(tmp.resolve("versions").toString());
+
+        byte[] zip = service.zip(folder);
+
+        List<String> names = new ArrayList<>();
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            for (ZipEntry entry; (entry = in.getNextEntry()) != null; ) {
+                names.add(entry.getName());
+                assertArrayEquals(expected.get(entry.getName()), in.readAllBytes(), entry.getName());
+                assertEquals(Instant.parse("2026-12-01T10:00:00Z"), entry.getLastModifiedTime().toInstant());
+            }
+        }
+        assertEquals(List.copyOf(expected.keySet()), names);
+        assertArrayEquals(zip, service.zip(folder), "the same files make the same zip");
+        // the bundles are those of a snapshot; the files of the version itself sit beside them
+        Files.delete(folder.resolve("CHANGES.md"));
+        assertEquals(List.of("apiproxy", "sharedflows/sf-log"),
+                List.copyOf(SnapshotService.unzip(service.zip(folder)).keySet()));
+    }
+
+    @Test
+    void refusesAVersionTooLargeToSend() throws IOException {
+        Path folder = tmp.resolve("versions/v001-a");
+        byte[] random = new byte[SnapshotService.PART * SnapshotService.MAX_PARTS + 1];
+        new Random(7).nextBytes(random);
+        Files.createDirectories(folder.resolve("apiproxy"));
+        Files.write(folder.resolve("apiproxy/big.bin"), random);
+        VersionSeriesService service = service(tmp.resolve("versions").toString());
+
+        assertEquals(413, assertThrows(UiService.UiException.class, () -> service.zip(folder)).status);
+    }
+
+    @Test
+    void pushesAVersionInPartsAndListsItInTheManifest() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("CHANGELOG.md"), "# Changelog\n");
+        write(root.resolve("v002-b/CHANGES.md"), "- Based on: v001\n");
+        write(root.resolve("v002-b/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        byte[] jar = new byte[SnapshotService.PART + 100];
+        new Random(7).nextBytes(jar);
+        Files.write(root.resolve("v002-b/apiproxy/lib.jar"), jar);
+        manifest = new LinkedHashMap<>(Map.of("series", "oauth", "sha256", "s0", "versionsSummary", "theirs",
+                "versions", List.of(Map.of("name", "v001-a", "order", 1))));
+        VersionSeriesService service = pushing(root);
+        byte[] zip = service.zip(root.resolve("v002-b"));
+
+        Map<String, Object> pushed = service.push("v002-b");
+
+        assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesBlobPut", "seriesManifestPut"), types);
+        assertEquals("v002-b", pushed.get("version"));
+        assertEquals(zip.length, pushed.get("size"));
+        assertEquals(2, pushed.get("parts"));
+        assertArrayEquals(zip, uploaded.toByteArray());
+        assertEquals("oauth", blobEnd.get("series"));
+        assertEquals("v002-b", blobEnd.get("version"));
+        assertEquals(SnapshotService.sha256(zip), blobEnd.get("sha256"));
+        assertEquals("s0", manifestPut.get("base"));
+        assertEquals("# Changelog\n", manifestPut.get("changelog"));
+        assertEquals("theirs", manifestPut.get("versionsSummary"), "a document not held here is left as it is");
+        List<?> versions = (List<?>) manifestPut.get("versions");
+        assertEquals("v001-a", ((Map<?, ?>) versions.get(0)).get("name"));
+        Map<?, ?> entry = (Map<?, ?>) versions.get(1);
+        assertEquals("v002-b", entry.get("name"));
+        assertEquals("v001", entry.get("base"));
+        assertEquals("- Based on: v001\n", entry.get("changes"));
+        assertEquals(SnapshotService.sha256(zip), entry.get("sha256"));
+
+        types.clear();
+        assertEquals(0, service.push("v002-b").get("parts"));
+        assertEquals(List.of("seriesManifestGet", "seriesManifestPut"), types, "the backend has these bytes");
+        assertEquals(2, ((List<?>) manifestPut.get("versions")).size());
+    }
+
+    @Test
+    void readsTheManifestAgainOnceWhenItChanged() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        VersionSeriesService service = pushing(root);
+        stale = 1;
+
+        service.push("v001-a");
+
+        assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesManifestPut", "seriesManifestGet",
+                "seriesManifestPut"), types);
+        assertEquals("other", manifestPut.get("base"));
+        assertEquals(2, ((List<?>) manifestPut.get("versions")).size(), "the version of the other write stays");
+
+        stale = 2;
+        types.clear();
+        assertEquals(502, assertThrows(UiService.UiException.class, () -> service.push("v001-a")).status);
+        assertEquals(2, types.stream().filter("seriesManifestPut"::equals).count());
+    }
+
+    @Test
+    void pushesNothingItCannotName() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("v001-a/apiproxy/broken.xml"), "<not xml");
+        VersionSeriesService service = pushing(root);
+
+        assertEquals(404, assertThrows(UiService.UiException.class, () -> service.push("v009-none")).status);
+        assertEquals(409, assertThrows(UiService.UiException.class, () -> service.push("v001-a")).status);
+        assertTrue(types.isEmpty());
+    }
+
+    private final KeyPair keys = Keys.generate();
+    private final List<String> types = new CopyOnWriteArrayList<>();
+    private final ByteArrayOutputStream uploaded = new ByteArrayOutputStream();
+    private Map<?, ?> blobEnd;
+    private Map<?, ?> manifestPut;
+    private Map<String, Object> manifest;
+    /** Manifest writes still to refuse, as if another workstation had written first. */
+    private int stale;
+    private HttpServer backend;
+
+    @AfterEach
+    void stop() {
+        if (backend != null) backend.stop(0);
+    }
+
+    /** A workstation talking to a backend that keeps one series, without its checks. */
+    private VersionSeriesService pushing(Path root) throws IOException {
+        backend = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        backend.createContext("/v1/exchange", exchange -> {
+            try (exchange) {
+                Envelope.Opened opened = Envelope.open(keys.getPrivate(), Keys.keyId(keys.getPublic()),
+                        exchange.getRequestBody().readAllBytes());
+                Map<?, ?> request = (Map<?, ?>) Json.parse(new String(opened.plaintext(), StandardCharsets.UTF_8));
+                Map<String, Object> reply = new LinkedHashMap<>();
+                reply.put("id", request.get("id"));
+                answer((String) request.get("type"), (Map<?, ?>) request.get("body"), reply);
+                byte[] sealed = opened.exchange().sealResponse(Json.write(reply).getBytes(StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(200, sealed.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(sealed);
+                }
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        backend.start();
+        Path settings = tmp.resolve("settings.json");
+        Settings.fromJson(Map.of("versionsRoot", root.toString())).save(settings);
+        Path config = tmp.resolve("backend.properties");
+        Files.writeString(config, "url=http://127.0.0.1:" + backend.getAddress().getPort() + "\npublicKey="
+                + Keys.encode(keys.getPublic()) + "\n");
+        UiService ui = new UiService(settings, tmp.resolve("history"), config);
+        ui.setToken("t");
+        return new VersionSeriesService(ui);
+    }
+
+    private void answer(String type, Map<?, ?> body, Map<String, Object> reply) {
+        types.add(type);
+        String failure = null;
+        Object answer = null;
+        switch (type) {
+            case "seriesManifestGet" -> {
+                if (manifest == null) failure = "No such series: it may have been deleted";
+                else answer = Map.of("manifest", manifest);
+            }
+            case "seriesBlobPut" -> {
+                uploaded.writeBytes(Base64.getDecoder().decode((String) body.get("data")));
+                if (body.get("sha256") == null) answer = Map.of("upload", "u1");
+                else {
+                    blobEnd = body;
+                    answer = Map.of("blob", Map.of("id", "u1"));
+                }
+            }
+            case "seriesManifestPut" -> {
+                manifestPut = body;
+                if (stale > 0) {
+                    stale--;
+                    manifest = new LinkedHashMap<>(Map.of("series", "oauth", "sha256", "other",
+                            "versions", List.of(Map.of("name", "v000-theirs", "order", 0))));
+                    failure = "The series changed since you read it: get it again";
+                } else {
+                    Map<String, Object> written = new LinkedHashMap<>();
+                    body.forEach((k, v) -> written.put((String) k, v));
+                    written.put("sha256", "next");
+                    manifest = written;
+                    answer = Map.of("manifest", written);
+                }
+            }
+            default -> throw new IllegalStateException(type);
+        }
+        reply.put("ok", failure == null);
+        if (failure == null) reply.put("body", answer);
+        else {
+            reply.put("status", 422);
+            reply.put("error", failure);
+        }
+    }
+
+    private static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
     }
 }
