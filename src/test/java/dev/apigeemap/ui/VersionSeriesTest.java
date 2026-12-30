@@ -20,6 +20,7 @@ import java.nio.file.attribute.FileTime;
 import java.security.KeyPair;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -140,7 +141,6 @@ class VersionSeriesTest {
     void zipsAVersionByteForByte() throws IOException {
         Path folder = tmp.resolve("versions/v001-a");
         Map<String, byte[]> expected = new LinkedHashMap<>();
-        expected.put("CHANGES.md", bytes("# v001\r\n- Date: 2026-12-30\r\n"));
         expected.put("apiproxy/oauth.xml", bytes("<APIProxy name=\"oauth\"/>\n"));
         expected.put("apiproxy/resources/java/lib.jar", new byte[]{0, 1, '\r', '\n', (byte) 0xff});
         expected.put("apiproxy/resources/node/node_modules/a/index.js", bytes("a\n"));
@@ -151,7 +151,7 @@ class VersionSeriesTest {
             Files.write(path, file.getValue());
             Files.setLastModifiedTime(path, FileTime.from(Instant.parse("2026-12-01T10:00:00Z")));
         }
-        for (String left : List.of(".DS_Store", "apiproxy/.DS_Store", "apiproxy/tests/target/report.html",
+        for (String left : List.of("CHANGES.md", "apiproxy.txt", ".DS_Store", "apiproxy/.DS_Store", "apiproxy/tests/target/report.html",
                 "sharedflows/sf-log/sharedflowbundle/node_modules/x.js", "sharedflows/sf-log/notes.txt",
                 "scratch/notes.txt")) {
             write(folder.resolve(left), "not sent");
@@ -170,10 +170,32 @@ class VersionSeriesTest {
         }
         assertEquals(List.copyOf(expected.keySet()), names);
         assertArrayEquals(zip, service.zip(folder), "the same files make the same zip");
-        // the bundles are those of a snapshot; the files of the version itself sit beside them
-        Files.delete(folder.resolve("CHANGES.md"));
+        // read back like the zip of a snapshot
         assertEquals(List.of("apiproxy", "sharedflows/sf-log"),
-                List.copyOf(SnapshotService.unzip(service.zip(folder)).keySet()));
+                List.copyOf(SnapshotService.unzip(zip).keySet()));
+    }
+
+    @Test
+    void fingerprintsTheContentWhateverTheDates() throws IOException {
+        Path mac = tmp.resolve("mac/v001-a");
+        Path windows = tmp.resolve("windows/v001-a");
+        for (Path folder : List.of(mac, windows)) {
+            write(folder.resolve("apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\n");
+            write(folder.resolve("sharedflows/sf-log/sharedflowbundle/sf-log.xml"), "<SharedFlowBundle/>\n");
+        }
+        write(windows.resolve("CHANGES.md"), "not in the blob");
+        Files.setLastModifiedTime(windows.resolve("apiproxy/oauth.xml"),
+                FileTime.from(Instant.parse("2020-01-01T00:00:00Z")));
+        VersionSeriesService service = service(tmp.resolve("mac").toString());
+
+        assertFalse(Arrays.equals(service.zip(mac), service.zip(windows)), "the dates make the zips differ");
+        String expected = "apiproxy/oauth.xml\n" + SnapshotService.sha256(bytes("<APIProxy name=\"oauth\"/>\n")) + "\n"
+                + "sharedflows/sf-log/sharedflowbundle/sf-log.xml\n"
+                + SnapshotService.sha256(bytes("<SharedFlowBundle/>\n")) + "\n";
+        assertEquals(SnapshotService.sha256(bytes(expected)), service.fingerprint(mac));
+        assertEquals(service.fingerprint(mac), service.fingerprint(windows));
+        write(windows.resolve("apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>\r\n");
+        assertFalse(service.fingerprint(mac).equals(service.fingerprint(windows)), "a line ending counts");
     }
 
     @Test
@@ -221,32 +243,33 @@ class VersionSeriesTest {
         assertEquals("v002-b", entry.get("name"));
         assertEquals("v001", entry.get("base"));
         assertEquals("- Based on: v001\n", entry.get("changes"));
-        assertEquals(SnapshotService.sha256(zip), entry.get("sha256"));
+        assertEquals(service.fingerprint(root.resolve("v002-b")), entry.get("sha256"));
+        assertEquals("u1", entry.get("blob"));
+        assertEquals((double) zip.length, entry.get("size"));
 
         types.clear();
-        assertEquals(0, service.push("v002-b").get("parts"));
-        assertEquals(List.of("seriesManifestGet", "seriesManifestPut"), types, "the backend has these bytes");
-        assertEquals(2, ((List<?>) manifestPut.get("versions")).size());
+        Files.setLastModifiedTime(root.resolve("v002-b/apiproxy/oauth.xml"), FileTime.from(Instant.EPOCH));
+        Map<String, Object> again = service.push("v002-b");
+        assertEquals(0, again.get("parts"));
+        assertEquals((long) zip.length, again.get("size"));
+        assertEquals(List.of("seriesManifestGet", "seriesManifestPut"), types, "the backend has this content");
+        List<?> rewritten = (List<?>) manifestPut.get("versions");
+        assertEquals(2, rewritten.size());
+        assertEquals("u1", ((Map<?, ?>) rewritten.get(1)).get("blob"));
     }
 
     @Test
-    void readsTheManifestAgainOnceWhenItChanged() throws Exception {
+    void doesNotWriteOverAManifestThatChanged() throws Exception {
         Path root = tmp.resolve("versions");
         write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
         VersionSeriesService service = pushing(root);
         stale = 1;
 
-        service.push("v001-a");
+        UiService.UiException refused = assertThrows(UiService.UiException.class, () -> service.push("v001-a"));
 
-        assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesManifestPut", "seriesManifestGet",
-                "seriesManifestPut"), types);
-        assertEquals("other", manifestPut.get("base"));
-        assertEquals(2, ((List<?>) manifestPut.get("versions")).size(), "the version of the other write stays");
-
-        stale = 2;
-        types.clear();
-        assertEquals(502, assertThrows(UiService.UiException.class, () -> service.push("v001-a")).status);
-        assertEquals(2, types.stream().filter("seriesManifestPut"::equals).count());
+        assertEquals(409, refused.status);
+        assertTrue(refused.getMessage().contains("refresh and try again"), refused.getMessage());
+        assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesManifestPut"), types);
     }
 
     @Test

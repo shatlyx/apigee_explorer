@@ -106,18 +106,12 @@ final class VersionSeriesService {
     }
 
     /**
-     * The zip of one version folder, every byte as on disk: {@code apiproxy/} and
-     * {@code sharedflows/<name>/sharedflowbundle/} as in a snapshot, and the files of the version folder itself
-     * ({@code CHANGES.md}). The same files with the same dates make the same zip.
+     * The blob of one version folder: {@code apiproxy/} and {@code sharedflows/<name>/sharedflowbundle/} as in a
+     * snapshot, every byte as on disk. The other files of the folder stay out ({@code CHANGES.md} travels in the
+     * manifest).
      */
     byte[] zip(Path versionFolder) throws IOException {
-        Map<String, Path> entries = new TreeMap<>();
-        try (Stream<Path> walk = Files.walk(versionFolder)) {
-            walk.filter(Files::isRegularFile).forEach(file -> {
-                String path = Xml.relativePath(versionFolder, file);
-                if (zipped(path)) entries.put(path, file);
-            });
-        }
+        Map<String, Path> entries = files(versionFolder);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(out)) {
             for (Map.Entry<String, Path> file : entries.entrySet()) {
@@ -136,19 +130,45 @@ final class VersionSeriesService {
         return out.toByteArray();
     }
 
-    /** Whether a file of a version folder (its path inside the folder, with {@code /}) goes in the zip. */
-    private static boolean zipped(String path) {
+    /**
+     * What tells two copies of a version apart: a hash of the path and bytes of each file of the blob. Unlike a hash of
+     * the zip, it is the same on every platform and whatever the dates of the files.
+     */
+    String fingerprint(Path versionFolder) throws IOException {
+        StringBuilder lines = new StringBuilder();
+        for (Map.Entry<String, Path> file : files(versionFolder).entrySet()) {
+            lines.append(file.getKey()).append('\n')
+                    .append(SnapshotService.sha256(Files.readAllBytes(file.getValue()))).append('\n');
+        }
+        return SnapshotService.sha256(lines.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The files of the blob of a version folder by their path inside it, with {@code /}, in the order of the paths. */
+    private static Map<String, Path> files(Path versionFolder) throws IOException {
+        Map<String, Path> files = new TreeMap<>();
+        try (Stream<Path> walk = Files.walk(versionFolder)) {
+            walk.filter(Files::isRegularFile).forEach(file -> {
+                String path = Xml.relativePath(versionFolder, file);
+                if (inBlob(path)) files.put(path, file);
+            });
+        }
+        return files;
+    }
+
+    private static boolean inBlob(String path) {
         String[] parts = path.split("/", 4);
-        if (parts.length == 1) return SnapshotService.sent(path);
-        if (parts[0].equals("apiproxy")) return SnapshotService.sent(path.substring(parts[0].length() + 1));
+        if (parts[0].equals("apiproxy")) {
+            return parts.length > 1 && SnapshotService.sent(path.substring(parts[0].length() + 1));
+        }
         return parts.length == 4 && parts[0].equals("sharedflows") && parts[2].equals("sharedflowbundle")
                 && SnapshotService.sent(parts[3]);
     }
 
     /**
      * Sends a version and lists it in the manifest of the series: {@code {version, size, parts, manifest}},
-     * {@code parts} being the parts sent, 0 when the manifest already listed these very bytes. A manifest changed by
-     * another workstation meanwhile is read again, once.
+     * {@code size} being that of the blob the manifest lists and {@code parts} the parts sent, 0 when it already
+     * listed a blob of the same content. A manifest changed by another workstation meanwhile is not written over: 409,
+     * to be asked again by the user.
      */
     Map<String, Object> push(String version) throws IOException {
         LocalVersion local = scan().stream().filter(v -> v.name().equals(version)).findFirst()
@@ -158,34 +178,47 @@ final class VersionSeriesService {
             throw new UiService.UiException(409, "No version declares a proxy name: it names the series, so nothing "
                     + "can be sent without it");
         }
-        byte[] bytes = zip(local.folder());
-        String sha256 = SnapshotService.sha256(bytes);
-        Map<String, Object> entry = new LinkedHashMap<>();
-        entry.put("name", local.name());
-        entry.put("order", local.order());
-        entry.put("base", local.base());
-        entry.put("size", bytes.length);
-        entry.put("sha256", sha256);
-        entry.put("changes", cut(local.changes(), MAX_CHANGES));
+        String fingerprint = fingerprint(local.folder());
 
         BackendClient backend = service.backend();
         Map<?, ?> current = manifest(backend, series);
+        Map<?, ?> listed = versions(current).stream()
+                .filter(v -> version.equals(v.get("name")) && fingerprint.equals(v.get("sha256"))
+                        && v.get("blob") != null)
+                .findFirst().orElse(null);
+        Object blob;
+        Object size;
         int sent = 0;
+        if (listed != null) {
+            blob = listed.get("blob");
+            size = listed.get("size") instanceof Number n ? n.longValue() : 0;
+        } else {
+            byte[] bytes = zip(local.folder());
+            sent = Math.max(1, (bytes.length + SnapshotService.PART - 1) / SnapshotService.PART);
+            blob = putBlob(backend, series, version, bytes, sent);
+            size = bytes.length;
+        }
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("name", local.name());
+        entry.put("order", local.order());
+        entry.put("blob", blob);
+        entry.put("base", local.base());
+        entry.put("size", size);
+        entry.put("sha256", fingerprint);
+        entry.put("changes", cut(local.changes(), MAX_CHANGES));
+
         Map<?, ?> written;
-        for (boolean again = false; ; again = true) {
-            if (sent == 0 && !holds(current, version, sha256)) sent = putBlob(backend, series, version, bytes);
-            try {
-                written = map(backend.call("seriesManifestPut", updated(current, series, entry)));
-                break;
-            } catch (IOException e) {
-                // the backend refuses a write made on a manifest that is no longer the one it keeps
-                if (again || !String.valueOf(e.getMessage()).contains("since you read it")) throw failure(e);
-                current = manifest(backend, series);
-            }
+        try {
+            written = map(backend.call("seriesManifestPut", updated(current, series, entry)));
+        } catch (IOException e) {
+            // the backend refuses a write made on a manifest that is no longer the one it keeps
+            if (!String.valueOf(e.getMessage()).contains("since you read it")) throw failure(e);
+            BackendClient.report(e, System.err);
+            throw new UiService.UiException(409, "The series changed on the backend meanwhile: refresh and try again");
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("version", version);
-        result.put("size", bytes.length);
+        result.put("size", size);
         result.put("parts", sent);
         result.put("manifest", written.get("manifest"));
         return result;
@@ -201,16 +234,11 @@ final class VersionSeriesService {
         }
     }
 
-    private static boolean holds(Map<?, ?> manifest, String version, String sha256) {
-        return versions(manifest).stream()
-                .anyMatch(v -> version.equals(v.get("name")) && sha256.equals(v.get("sha256")));
-    }
-
-    /** Sends the zip of a version part after part, as a snapshot goes, and tells how many parts it made. */
-    private static int putBlob(BackendClient backend, String series, String version, byte[] bytes) {
+    /** Sends the zip of a version part after part, as a snapshot goes, and gives the id of the blob it makes. */
+    private static Object putBlob(BackendClient backend, String series, String version, byte[] bytes, int parts) {
         int part = SnapshotService.PART;
-        int parts = Math.max(1, (bytes.length + part - 1) / part);
         String upload = null;
+        Map<?, ?> answer = Map.of();
         for (int i = 0; i < parts; i++) {
             Map<String, Object> body = new LinkedHashMap<>();
             if (upload != null) body.put("upload", upload);
@@ -224,7 +252,6 @@ final class VersionSeriesService {
                 body.put("size", bytes.length);
                 body.put("sha256", SnapshotService.sha256(bytes));
             }
-            Map<?, ?> answer;
             try {
                 answer = map(backend.call("seriesBlobPut", body));
             } catch (IOException e) {
@@ -232,7 +259,9 @@ final class VersionSeriesService {
             }
             if (upload == null && answer.get("upload") instanceof String started) upload = started;
         }
-        return parts;
+        Object id = map(answer.get("blob")).get("id");
+        if (id == null) throw new UiService.UiException(502, "Unexpected answer from the backend");
+        return id;
     }
 
     /**
