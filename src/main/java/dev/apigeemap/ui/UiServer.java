@@ -264,16 +264,18 @@ public final class UiServer {
             case "POST /api/snapshots/delete" -> json(exchange, 200, snapshots.delete(query.get("id")));
             case "GET /api/versions" -> json(exchange, 200, versions.list());
             case "POST /api/versions/push" -> {
+                Map<?, ?> request = request(exchange);
+                List<?> confirmed = confirmed(request);
                 Object manifest = null;
-                for (String version : versionNames(request(exchange).get("versions"))) {
-                    manifest = versions.push(version).get("manifest");
+                for (String version : versionNames(request.get("versions"))) {
+                    manifest = versions.push(version, confirmed.contains(version)).get("manifest");
                 }
                 json(exchange, 200, manifest);
             }
             case "POST /api/versions/pull" -> {
                 Map<?, ?> request = request(exchange);
                 List<String> chosen = versionNames(request.get("versions"));
-                keepLocal(chosen, request.get("overwrite") instanceof List<?> confirmed ? confirmed : List.of());
+                keepLocal(chosen, confirmed(request));
                 json(exchange, 200, Map.of("written", versions.pull(chosen)));
             }
             case "POST /api/versions/delete" -> {
@@ -333,6 +335,11 @@ public final class UiServer {
     private static Map<?, ?> request(HttpExchange exchange) throws IOException {
         if (Json.parse(body(exchange)) instanceof Map<?, ?> map) return map;
         throw new IllegalArgumentException("The request must be a JSON object");
+    }
+
+    /** The versions the user agreed to write over. */
+    private static List<?> confirmed(Map<?, ?> request) {
+        return request.get("overwrite") instanceof List<?> names ? names : List.of();
     }
 
     private static List<String> versionNames(Object value) {

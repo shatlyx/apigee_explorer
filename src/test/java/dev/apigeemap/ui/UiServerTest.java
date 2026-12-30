@@ -144,6 +144,19 @@ class UiServerTest {
             assertEquals(200, response.statusCode(), response.body());
             assertEquals(List.of("v001-a"), ((Map<?, ?>) Json.parse(response.body())).get("written"));
 
+            // the team's copy that differs is replaced only when named as such
+            Files.writeString(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"2\"/>");
+            types.clear();
+            response = send("POST", "/api/versions/push", chosen, true);
+            assertEquals(409, response.statusCode(), response.body());
+            assertTrue(response.body().contains("v001-a"), response.body());
+            assertEquals(List.of("seriesManifestGet"), types, "nothing is sent");
+            types.clear();
+            response = send("POST", "/api/versions/push",
+                    "{\"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
+            assertEquals(200, response.statusCode(), response.body());
+            assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesManifestPut"), types);
+
             response = send("POST", "/api/versions/delete", "{\"version\": \"v002-b\"}", true);
             assertEquals(200, response.statusCode(), response.body());
             assertEquals("oauth", ((Map<?, ?>) Json.parse(response.body())).get("series"));

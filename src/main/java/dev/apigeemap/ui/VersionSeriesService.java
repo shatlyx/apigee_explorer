@@ -166,13 +166,19 @@ final class VersionSeriesService {
                 && SnapshotService.sent(parts[3]);
     }
 
+    /** {@link #push(String, boolean)} that replaces no copy differing from the one held here. */
+    Map<String, Object> push(String version) throws IOException {
+        return push(version, false);
+    }
+
     /**
      * Sends a version and lists it in the manifest of the series: {@code {version, size, parts, manifest}},
      * {@code size} being that of the blob the manifest lists and {@code parts} the parts sent, 0 when it already
      * listed a blob of the same content. A manifest changed by another workstation meanwhile is not written over: 409,
-     * to be asked again by the user.
+     * to be asked again by the user. Nor is a copy of the version that differs replaced without {@code overwrite}:
+     * 409, before anything is sent.
      */
-    Map<String, Object> push(String version) throws IOException {
+    Map<String, Object> push(String version, boolean overwrite) throws IOException {
         LocalVersion local = scan().stream().filter(v -> v.name().equals(version)).findFirst()
                 .orElseThrow(() -> new UiService.UiException(404, "No such version in the versions folder"));
         String series = seriesId();
@@ -184,6 +190,11 @@ final class VersionSeriesService {
 
         BackendClient backend = service.backend();
         Map<?, ?> current = manifest(backend, series);
+        if (!overwrite && versions(current).stream()
+                .anyMatch(v -> version.equals(v.get("name")) && !fingerprint.equals(v.get("sha256")))) {
+            throw new UiService.UiException(409, version
+                    + " differs on the backend: refresh and confirm that the copy there can be replaced");
+        }
         Map<?, ?> listed = versions(current).stream()
                 .filter(v -> version.equals(v.get("name")) && fingerprint.equals(v.get("sha256"))
                         && v.get("blob") != null)

@@ -110,7 +110,7 @@ const api = {
   importSnapshot: (id, apply) => request('POST', '/api/snapshots/import?id=' + encodeURIComponent(id) + (apply ? '&apply=true' : '')),
   deleteSnapshot: id => request('POST', '/api/snapshots/delete?id=' + encodeURIComponent(id)),
   versions: () => request('GET', '/api/versions'),
-  pushVersions: versions => request('POST', '/api/versions/push', {versions}),
+  pushVersions: (versions, overwrite) => request('POST', '/api/versions/push', {versions, overwrite}),
   pullVersions: (versions, overwrite) => request('POST', '/api/versions/pull', {versions, overwrite}),
   deleteVersion: version => request('POST', '/api/versions/delete', {version}),
   library: refresh => request('GET', '/api/documentation' + (refresh ? '?refresh=true' : '')),
@@ -4384,8 +4384,12 @@ function showVersions() {
 }
 
 async function pushVersions(versions, button) {
+  const over = versions.filter(v => v.state === 'differs').map(v => v.name);
+  if (over.length && !await confirmDialog('Replace the copy of the team?', 'These versions differ on the backend: '
+      + over.join(', ') + '. Their copy there will be replaced by yours, for every workstation of the team. '
+      + 'This cannot be undone.', 'Replace')) return;
   try {
-    const manifest = await busy(button, 'Pushing…', () => api.pushVersions(versions.map(v => v.name)));
+    const manifest = await busy(button, 'Pushing…', () => api.pushVersions(versions.map(v => v.name), over));
     const sent = new Map(manifest.versions.map(entry => [entry.name, entry]));
     for (const version of versions) {
       version.state = 'same';
