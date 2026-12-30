@@ -363,6 +363,21 @@ class UiServerTest {
     }
 
     @Test
+    void keepsTheVersionsFolderOfTheSettings() throws Exception {
+        String body = Json.write(Map.of("versionsRoot", " " + tmp.resolve("versions") + " "));
+        assertEquals(200, send("PUT", "/api/settings", body, true).statusCode());
+
+        Map<?, ?> payload = (Map<?, ?>) Json.parse(get("/api/settings").body());
+        assertEquals(tmp.resolve("versions").toString(), ((Map<?, ?>) payload.get("settings")).get("versionsRoot"));
+
+        assertEquals(200, send("POST", "/api/false-positive", "{\"rule\": \"DES-01\", \"bundle\": \"b\", "
+                + "\"location\": \"x\", \"reason\": \"y\"}", true).statusCode());
+        restart();
+        payload = (Map<?, ?>) Json.parse(get("/api/settings").body());
+        assertEquals(tmp.resolve("versions").toString(), ((Map<?, ?>) payload.get("settings")).get("versionsRoot"));
+    }
+
+    @Test
     void savesSettingsThatChangeTheMigration() throws Exception {
         Map<?, ?> payload = (Map<?, ?>) Json.parse(get("/api/settings").body());
         assertEquals(40, ((List<?>) payload.get("rules")).size());

@@ -4743,6 +4743,7 @@ function normalize(settings) {
     severities: Object.fromEntries(Object.entries(settings.severities || {}).sort()),
     namingPrefixes: Object.fromEntries(Object.entries(settings.namingPrefixes || {}).sort()),
     falsePositives: (settings.falsePositives || []).map(({rule, bundle, location, reason}) => ({rule, bundle, location, reason})),
+    versionsRoot: (settings.versionsRoot || '').trim(),
   };
 }
 

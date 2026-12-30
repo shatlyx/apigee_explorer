@@ -24,10 +24,11 @@ import java.util.Map;
  * @param severities        severity overrides by rule id
  * @param namingPrefixes    accepted policy name prefixes by policy type, replacing the defaults of that type
  * @param falsePositives    findings marked as false positives, one per rule, bundle and location
+ * @param versionsRoot      folder holding the vNNN-subject/ versions of a proxy
  */
 public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String outputDir, List<String> disabledRules,
                        Map<String, String> severities, Map<String, List<String>> namingPrefixes,
-                       List<FalsePositive> falsePositives) {
+                       List<FalsePositive> falsePositives, String versionsRoot) {
 
     public static final Settings EMPTY = new Settings("", List.of(), "", List.of(), Map.of(), Map.of(), List.of());
 
@@ -48,6 +49,14 @@ public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String o
             }
         }
         falsePositives = List.copyOf(unique);
+        versionsRoot = versionsRoot == null ? "" : versionsRoot.trim();
+    }
+
+    /** Settings without a versions root. */
+    public Settings(String proxiesRoot, List<String> sharedFlowDirs, String outputDir, List<String> disabledRules,
+                    Map<String, String> severities, Map<String, List<String>> namingPrefixes,
+                    List<FalsePositive> falsePositives) {
+        this(proxiesRoot, sharedFlowDirs, outputDir, disabledRules, severities, namingPrefixes, falsePositives, "");
     }
 
     public static Path defaultFile() {
@@ -86,7 +95,7 @@ public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String o
         }
         return new Settings(string(map.get("proxiesRoot")), strings(map.get("sharedFlowDirs")),
                 string(map.get("outputDir")), strings(map.get("disabledRules")), severities, prefixes,
-                falsePositives(map.get("falsePositives")));
+                falsePositives(map.get("falsePositives")), string(map.get("versionsRoot")));
     }
 
     MigrationOptions migrationOptions() {
@@ -110,7 +119,8 @@ public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String o
     }
 
     private Settings withFalsePositives(List<FalsePositive> updated) {
-        return new Settings(proxiesRoot, sharedFlowDirs, outputDir, disabledRules, severities, namingPrefixes, updated);
+        return new Settings(proxiesRoot, sharedFlowDirs, outputDir, disabledRules, severities, namingPrefixes, updated,
+                versionsRoot);
     }
 
     List<Path> sharedFlowPaths() {
