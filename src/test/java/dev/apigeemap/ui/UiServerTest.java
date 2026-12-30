@@ -40,7 +40,7 @@ class UiServerTest {
     void start() throws IOException {
         Path settings = tmp.resolve("settings.json");
         new Settings(EXAMPLES.toString(), List.of(EXAMPLES.resolve("sharedflows").toString()),
-                tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of()).save(settings);
+                tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of(), "").save(settings);
         restart();
     }
 
@@ -137,7 +137,7 @@ class UiServerTest {
         Path shared = tmp.resolve("shared");
         copy(EXAMPLES.resolve("sharedflows"), shared);
         new Settings(root.toString(), List.of(shared.toString()), tmp.resolve("out").toString(), List.of(), Map.of(),
-                Map.of(), List.of()).save(tmp.resolve("settings.json"));
+                Map.of(), List.of(), "").save(tmp.resolve("settings.json"));
         restart();
         assertEquals(2.0, ((Map<?, ?>) Json.parse(post("/api/proxies/analyze").body())).get("analyzed"));
         assertEquals(0.0, ((Map<?, ?>) Json.parse(post("/api/proxies/analyze").body())).get("analyzed"));
@@ -191,7 +191,7 @@ class UiServerTest {
         }
         Files.writeString(manifest, "<not xml");
         new Settings(root.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
-                List.of()).save(tmp.resolve("settings.json"));
+                List.of(), "").save(tmp.resolve("settings.json"));
         restart();
         assertEquals(1.0, ((Map<?, ?>) Json.parse(post("/api/proxies/analyze").body())).get("failed"));
         Map<?, ?> broken = listed("broken-api");
@@ -209,7 +209,7 @@ class UiServerTest {
         Path root = tmp.resolve("proxies");
         copy(EXAMPLES.resolve("orders-api"), root.resolve("orders-api"));
         new Settings(root.toString(), List.of(EXAMPLES.resolve("sharedflows").toString()), tmp.resolve("out").toString(),
-                List.of(), Map.of(), Map.of(), List.of()).save(tmp.resolve("settings.json"));
+                List.of(), Map.of(), Map.of(), List.of(), "").save(tmp.resolve("settings.json"));
         restart();
         String analyzed = Json.write(((Map<?, ?>) Json.parse(post("/api/proxy/analyze?id=orders-api").body()))
                 .get("migration"));
@@ -243,7 +243,7 @@ class UiServerTest {
         Path root = tmp.resolve("proxies");
         copy(EXAMPLES.resolve("orders-api"), root.resolve("broken-api"));
         new Settings(root.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
-                List.of()).save(tmp.resolve("settings.json"));
+                List.of(), "").save(tmp.resolve("settings.json"));
         restart();
         post("/api/proxy/analyze?id=broken-api");
         Files.writeString(root.resolve("broken-api/apiproxy/orders-api.xml"), "<not xml");
@@ -333,7 +333,7 @@ class UiServerTest {
         Path shared = tmp.resolve("shared");
         copy(EXAMPLES.resolve("sharedflows"), shared);
         new Settings(root.toString(), List.of(shared.toString()), tmp.resolve("out").toString(), List.of(), Map.of(),
-                Map.of(), List.of()).save(tmp.resolve("settings.json"));
+                Map.of(), List.of(), "").save(tmp.resolve("settings.json"));
         restart();
         Path proxy = root.resolve("orders-api/apiproxy");
         String endpoint = Files.readString(proxy.resolve("proxies/default.xml"));

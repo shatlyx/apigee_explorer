@@ -172,7 +172,7 @@ class UiSnapshotTest {
     private UiServer workstation(Path dir) throws Exception {
         Path settings = dir.resolve("settings.json");
         new Settings(dir.resolve("proxies").toString(), List.of(dir.resolve("sharedflows").toString()),
-                dir.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of()).save(settings);
+                dir.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of(), "").save(settings);
         Path config = dir.resolve("backend.properties");
         Files.writeString(config, "url=http://127.0.0.1:" + backend.getAddress().getPort() + "\npublicKey="
                 + Keys.encode(keys.getPublic()) + "\n");

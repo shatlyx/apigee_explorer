@@ -7,6 +7,7 @@ import org.w3c.dom.Element;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -19,16 +20,19 @@ import java.util.stream.Stream;
 
 /**
  * The local series of proxy versions: the {@code vNNN-<subject>/} folders of the versions root of the settings. Only
- * reads files; an unset or missing versions root is an empty series.
+ * reads files; an unset, invalid or missing versions root is an empty series.
  */
 final class VersionSeriesService {
 
     private static final Pattern FOLDER = Pattern.compile("^v(\\d{1,9})-.*");
+    /** The longest {@code base} the backend accepts. */
+    private static final int MAX_BASE = 200;
 
     /**
      * One version folder.
      *
-     * @param base    the {@code Based on} line of the header of {@code CHANGES.md}, empty when there is none
+     * @param base    the {@code Based on} line of the header of {@code CHANGES.md}, cut to {@value #MAX_BASE} characters,
+     *                empty when there is none
      * @param date    the {@code Date} line of that header, empty when there is none
      * @param changes the whole {@code CHANGES.md}, empty when there is none
      */
@@ -55,19 +59,22 @@ final class VersionSeriesService {
             Matcher matcher = FOLDER.matcher(name);
             if (!matcher.matches()) continue;
             String changes = read(folder.resolve("CHANGES.md"));
-            versions.add(new LocalVersion(name, Integer.parseInt(matcher.group(1)), header(changes, "Based on"),
+            versions.add(new LocalVersion(name, Integer.parseInt(matcher.group(1)), cut(header(changes, "Based on"), MAX_BASE),
                     header(changes, "Date"), changes, folder));
         }
         versions.sort(Comparator.comparingInt(LocalVersion::order).thenComparing(LocalVersion::name));
         return versions;
     }
 
-    /** The documents of the series: {@code changelog} and {@code versionsSummary}, empty when absent. */
+    /**
+     * The documents of the series: {@code changelog} and {@code versionsSummary}, each read from the versions root,
+     * else from its parent folder; empty when absent.
+     */
     Map<String, String> roots() throws IOException {
         Path root = root();
         Map<String, String> documents = new LinkedHashMap<>();
-        documents.put("changelog", root == null ? "" : read(root.resolve("CHANGELOG.md")));
-        documents.put("versionsSummary", root == null ? "" : read(root.resolve("VERSIONS-SUMMARY.md")));
+        documents.put("changelog", document(root, "CHANGELOG.md"));
+        documents.put("versionsSummary", document(root, "VERSIONS-SUMMARY.md"));
         return documents;
     }
 
@@ -87,12 +94,29 @@ final class VersionSeriesService {
         return "";
     }
 
-    /** The versions root of the settings, or null when it is not set or not a folder. */
+    /** The versions root of the settings, or null when it is not set, not a path or not a folder. */
     private Path root() {
         String configured = service.settings().versionsRoot();
         if (configured.isEmpty()) return null;
-        Path root = Path.of(configured);
-        return Files.isDirectory(root) ? root : null;
+        try {
+            Path root = Path.of(configured);
+            return Files.isDirectory(root) ? root : null;
+        } catch (InvalidPathException e) {
+            return null;
+        }
+    }
+
+    private static String document(Path root, String name) throws IOException {
+        if (root == null) return "";
+        if (Files.isRegularFile(root.resolve(name))) return read(root.resolve(name));
+        Path parent = root.toAbsolutePath().normalize().getParent();
+        return parent == null ? "" : read(parent.resolve(name));
+    }
+
+    private static String cut(String text, int max) {
+        if (text.length() <= max) return text;
+        // not in the middle of a surrogate pair
+        return text.substring(0, Character.isHighSurrogate(text.charAt(max - 1)) ? max - 1 : max);
     }
 
     /** The text of a file, empty when there is none; bytes that are not UTF-8 do not fail the read. */

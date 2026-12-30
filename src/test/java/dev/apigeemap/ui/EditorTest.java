@@ -43,7 +43,7 @@ class EditorTest {
         copy(EXAMPLES.resolve("sharedflows"), tmp.resolve("sharedflows"));
         Path settings = tmp.resolve("settings.json");
         new Settings(proxies.toString(), List.of(tmp.resolve("sharedflows").toString()),
-                tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of()).save(settings);
+                tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of(), "").save(settings);
         server = UiServer.start(settings, tmp.resolve("history"), tmp.resolve("backend.properties"), 0);
     }
 

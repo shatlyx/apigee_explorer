@@ -30,7 +30,7 @@ public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String o
                        Map<String, String> severities, Map<String, List<String>> namingPrefixes,
                        List<FalsePositive> falsePositives, String versionsRoot) {
 
-    public static final Settings EMPTY = new Settings("", List.of(), "", List.of(), Map.of(), Map.of(), List.of());
+    public static final Settings EMPTY = new Settings("", List.of(), "", List.of(), Map.of(), Map.of(), List.of(), "");
 
     public Settings {
         proxiesRoot = proxiesRoot == null ? "" : proxiesRoot.trim();
@@ -50,13 +50,6 @@ public record Settings(String proxiesRoot, List<String> sharedFlowDirs, String o
         }
         falsePositives = List.copyOf(unique);
         versionsRoot = versionsRoot == null ? "" : versionsRoot.trim();
-    }
-
-    /** Settings without a versions root. */
-    public Settings(String proxiesRoot, List<String> sharedFlowDirs, String outputDir, List<String> disabledRules,
-                    Map<String, String> severities, Map<String, List<String>> namingPrefixes,
-                    List<FalsePositive> falsePositives) {
-        this(proxiesRoot, sharedFlowDirs, outputDir, disabledRules, severities, namingPrefixes, falsePositives, "");
     }
 
     public static Path defaultFile() {

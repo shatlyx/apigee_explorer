@@ -69,7 +69,7 @@ class UiFixTest {
         startBackend();
         Path settings = tmp.resolve("settings.json");
         new Settings(tmp.resolve("proxies").toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(),
-                Map.of(), List.of()).save(settings);
+                Map.of(), List.of(), "").save(settings);
         Path config = tmp.resolve("backend.properties");
         Files.writeString(config, "url=http://127.0.0.1:" + backend.getAddress().getPort() + "\npublicKey="
                 + Keys.encode(keys.getPublic()) + "\n");
@@ -295,7 +295,7 @@ class UiFixTest {
         server.stop();
         Path settings = tmp.resolve("settings.json");
         new Settings(tmp.resolve("proxies").toString(), List.of(tmp.resolve("sharedflows").toString()),
-                tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of()).save(settings);
+                tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(), List.of(), "").save(settings);
         server = UiServer.start(settings, tmp.resolve("history"), tmp.resolve("backend.properties"), 0);
         send("/api/token", "PUT", Json.write(Map.of("token", "t")));
 
