@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -53,9 +54,11 @@ public final class UiServer {
     private final HttpServer server;
     private final SnapshotService snapshots;
     private final DocumentationLibrary documentation;
+    private final VersionSeriesService versions;
 
     private UiServer(UiService service, EditorService editor, MockIdp idp, HttpServer server) {
         this.snapshots = new SnapshotService(service);
+        this.versions = new VersionSeriesService(service);
         this.documentation = new DocumentationLibrary((type, body) -> service.backend().call(type, body),
                 service.historyRoot().toAbsolutePath().normalize().resolveSibling("library"));
         this.service = service;
@@ -259,6 +262,25 @@ public final class UiServer {
             case "POST /api/snapshots/import" -> json(exchange, 200,
                     snapshots.importSnapshot(query.get("id"), "true".equals(query.get("apply"))));
             case "POST /api/snapshots/delete" -> json(exchange, 200, snapshots.delete(query.get("id")));
+            case "GET /api/versions" -> json(exchange, 200, versions.list());
+            case "POST /api/versions/push" -> {
+                Object manifest = null;
+                for (String version : versionNames(request(exchange).get("versions"))) {
+                    manifest = versions.push(version).get("manifest");
+                }
+                json(exchange, 200, manifest);
+            }
+            case "POST /api/versions/pull" -> {
+                Map<?, ?> request = request(exchange);
+                List<String> chosen = versionNames(request.get("versions"));
+                keepLocal(chosen, request.get("overwrite") instanceof List<?> confirmed ? confirmed : List.of());
+                json(exchange, 200, Map.of("written", versions.pull(chosen)));
+            }
+            case "POST /api/versions/delete" -> {
+                String version = text(request(exchange).get("version"));
+                if (version == null || version.isEmpty()) throw new IllegalArgumentException("No version named");
+                json(exchange, 200, versions.delete(version));
+            }
             case "GET /api/documentation" -> json(exchange, 200, documentation.list("true".equals(query.get("refresh"))));
             case "GET /api/documentation/file" -> json(exchange, 200, documentation.read(query.get("path")));
             case "POST /api/documentation/save" -> {
@@ -292,6 +314,32 @@ public final class UiServer {
                     documentation.folder(text(((Map<?, ?>) Json.parse(body(exchange))).get("path"))));
             default -> json(exchange, 404, Map.of("error", "Not found: " + method + " " + path));
         }
+    }
+
+    /**
+     * Refuses to pull over a version held here unless it is named in {@code confirmed}: the page may show what was
+     * there when it was opened. Nothing is asked of the backend.
+     */
+    private void keepLocal(List<String> chosen, List<?> confirmed) throws IOException {
+        for (VersionSeriesService.LocalVersion local : versions.scan()) {
+            if (chosen.contains(local.name()) && !confirmed.contains(local.name())) {
+                throw new UiService.UiException(409, local.name()
+                        + " is already in the versions folder: refresh and confirm that it can be written over");
+            }
+        }
+    }
+
+    /** The body as a JSON object. */
+    private static Map<?, ?> request(HttpExchange exchange) throws IOException {
+        if (Json.parse(body(exchange)) instanceof Map<?, ?> map) return map;
+        throw new IllegalArgumentException("The request must be a JSON object");
+    }
+
+    private static List<String> versionNames(Object value) {
+        if (value instanceof List<?> list && !list.isEmpty() && list.stream().allMatch(v -> v instanceof String)) {
+            return list.stream().map(String.class::cast).distinct().toList();
+        }
+        throw new IllegalArgumentException("No version chosen");
     }
 
     private Map<String, Object> settingsPayload() {

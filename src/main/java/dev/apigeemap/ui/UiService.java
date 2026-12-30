@@ -235,6 +235,7 @@ final class UiService {
             }
         }
         checks.put("proxiesRoot", root);
+        checks.put("versionsRoot", folder("versions folder", s.versionsRoot(), ""));
         List<PathCheck> sharedFlows = new ArrayList<>();
         for (String dir : s.sharedFlowDirs()) {
             PathCheck check = folder("shared flow folder", dir, "");

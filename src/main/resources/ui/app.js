@@ -109,6 +109,10 @@ const api = {
   sendSnapshot: (id, label) => request('POST', '/api/snapshots/send?id=' + encodeURIComponent(id), {label}),
   importSnapshot: (id, apply) => request('POST', '/api/snapshots/import?id=' + encodeURIComponent(id) + (apply ? '&apply=true' : '')),
   deleteSnapshot: id => request('POST', '/api/snapshots/delete?id=' + encodeURIComponent(id)),
+  versions: () => request('GET', '/api/versions'),
+  pushVersions: versions => request('POST', '/api/versions/push', {versions}),
+  pullVersions: (versions, overwrite) => request('POST', '/api/versions/pull', {versions, overwrite}),
+  deleteVersion: version => request('POST', '/api/versions/delete', {version}),
   library: refresh => request('GET', '/api/documentation' + (refresh ? '?refresh=true' : '')),
   libraryFile: path => request('GET', '/api/documentation/file?path=' + encodeURIComponent(path)),
   librarySave: (path, content, base) => request('POST', '/api/documentation/save', {path, content, base}),
@@ -362,6 +366,7 @@ let currentHash = location.hash;
 async function route() {
   const [name = 'proxies', ...rest] = location.hash.replace(/^#\/?/, '').split('/');
   const routes = {proxies: proxiesView, proxy: proxyView, editor: editorView, overview: overviewView, snapshots: snapshotsView,
+    versions: versionsView,
     documentation: documentationView, idp: idpView, settings: settingsView};
   const render = routes[name] || proxiesView;
   document.querySelectorAll('[data-nav]').forEach(a =>
@@ -4277,6 +4282,163 @@ async function deleteSnapshot(snapshot, button) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The versions as last asked, and those chosen: going back to the page shows them without asking again. */
+const versionsState = {list: null, asked: null, chosen: new Set()};
+
+const VERSION_STATES = {
+  localOnly: ['local only', '', 'In the versions folder, not on the backend'],
+  remoteOnly: ['remote only', 'auto', 'On the backend, not in the versions folder'],
+  same: ['same', 'ok', 'The files are the same on both sides'],
+  differs: ['differs', 'warn', 'The files here are not those of the backend'],
+};
+
+async function versionsView() {
+  const {settings} = await api.settings();
+  const head = actions => h('div', {class: 'head'},
+    h('div', {}, h('h1', {}, 'Versions'),
+      h('p', {class: 'meta'}, 'The versions of a proxy in your versions folder, and those the team has on the backend. '
+        + 'Push sends yours; Pull writes theirs into the folder.')),
+    actions);
+  if (!settings.versionsRoot) {
+    return h('div', {}, head(), h('div', {style: 'margin-top:16px'},
+      empty('No versions folder configured.', h('a', {class: 'button', href: '#/settings'}, 'Open Settings'))));
+  }
+  const refresh = h('button', {type: 'button', onclick: () => { versionsState.list = null; route(); }}, 'Refresh');
+  if (!versionsState.list) {
+    versionsState.list = await api.versions();
+    versionsState.asked = new Date();
+  }
+  const list = versionsState.list;
+  const chosen = versionsState.chosen;
+  const names = new Set(list.versions.map(v => v.name));
+  [...chosen].filter(name => !names.has(name)).forEach(name => chosen.delete(name));
+
+  const local = () => list.versions.filter(v => chosen.has(v.name) && v.state !== 'remoteOnly');
+  const remote = () => list.versions.filter(v => chosen.has(v.name) && v.state !== 'localOnly');
+  const push = h('button', {type: 'button', class: 'primary', onclick: () => pushVersions(local(), push)});
+  const pull = h('button', {type: 'button', onclick: () => pullVersions(remote(), pull)});
+  const update = () => {
+    push.textContent = 'Push selected' + (local().length ? ' (' + local().length + ')' : '');
+    pull.textContent = 'Pull selected' + (remote().length ? ' (' + remote().length + ')' : '');
+    push.disabled = !local().length;
+    pull.disabled = !remote().length;
+  };
+  update();
+
+  const page = h('div', {}, head(h('div', {class: 'actions'}, push, pull, refresh)));
+  page.append(h('p', {class: 'sub'}, list.series ? 'Series ' + list.series + ', list as of ' : 'List as of ',
+    versionsState.asked.toLocaleString(), '.'));
+  if (!list.versions.length) {
+    page.append(h('div', {style: 'margin-top:16px'}, empty('No version yet, neither in the versions folder nor on the backend.',
+      h('a', {class: 'button', href: '#/settings'}, 'Open Settings'))));
+    return page;
+  }
+
+  const boxes = list.versions.map(version => h('input', {type: 'checkbox', checked: chosen.has(version.name),
+    'aria-label': 'Select ' + version.name,
+    onchange: e => {
+      if (e.target.checked) chosen.add(version.name); else chosen.delete(version.name);
+      all.checked = chosen.size === list.versions.length;
+      update();
+    }}));
+  const all = h('input', {type: 'checkbox', checked: chosen.size === list.versions.length, 'aria-label': 'Select all versions',
+    onchange: e => {
+      list.versions.forEach((version, i) => {
+        boxes[i].checked = e.target.checked;
+        if (e.target.checked) chosen.add(version.name); else chosen.delete(version.name);
+      });
+      update();
+    }});
+  const view = table(['', 'Version', {label: 'Order', class: 'num'}, 'State', {label: 'Size', class: 'num'}, 'Changes', ''],
+    list.versions.map((version, i) => {
+      const [label, style, title] = VERSION_STATES[version.state];
+      const remove = version.state === 'localOnly' ? null
+        : h('button', {type: 'button', onclick: () => deleteVersion(version, remove)}, 'Delete');
+      return h('tr', {},
+        h('td', {}, boxes[i]),
+        h('td', {}, h('b', {}, version.name),
+          version.base ? [h('br'), h('span', {class: 'sub'}, 'Based on ' + version.base)] : null),
+        h('td', {class: 'num'}, version.order),
+        h('td', {}, h('span', {class: 'badge ' + style, title}, label)),
+        h('td', {class: 'num nowrap'}, version.size ? size(version.size) : h('span', {class: 'sub'}, '—')),
+        h('td', {}, version.changes
+          ? h('details', {}, h('summary', {class: 'sub'}, 'Read'), markdown(version.changes))
+          : h('span', {class: 'sub'}, 'none')),
+        h('td', {class: 'nowrap'}, remove));
+    }));
+  view.querySelector('th').append(all);
+  page.append(view);
+  for (const [title, text] of [['Changelog', list.changelog], ['Summary of the versions', list.versionsSummary]]) {
+    if (text) page.append(h('details', {style: 'margin-top:16px'}, h('summary', {}, title), markdown(text)));
+  }
+  return page;
+}
+
+/** Shows the versions again, unless the user went to another page meanwhile. */
+function showVersions() {
+  if (location.hash.startsWith('#/versions')) route();
+}
+
+async function pushVersions(versions, button) {
+  try {
+    const manifest = await busy(button, 'Pushing…', () => api.pushVersions(versions.map(v => v.name)));
+    const sent = new Map(manifest.versions.map(entry => [entry.name, entry]));
+    for (const version of versions) {
+      version.state = 'same';
+      version.size = sent.get(version.name).size;
+    }
+    versionsState.list.series = manifest.series;
+    versionsState.list.changelog = manifest.changelog || '';
+    versionsState.list.versionsSummary = manifest.versionsSummary || '';
+    versionsState.chosen.clear();
+    toast('Pushed: ' + versions.map(v => v.name).join(', '));
+  } catch (error) {
+    // some may have gone before the one that failed
+    versionsState.list = null;
+    toast(error.message, true);
+  }
+  showVersions();
+}
+
+async function pullVersions(versions, button) {
+  const over = versions.filter(v => v.state !== 'remoteOnly').map(v => v.name);
+  if (over.length && !await confirmDialog('Write over your files?', 'These versions are already in your versions folder: '
+      + over.join(', ') + '. Their proxy and shared flow files become those of the backend: changes made here are lost, '
+      + 'and files the backend does not have are removed. This cannot be undone.', 'Write over')) return;
+  try {
+    const done = await busy(button, 'Pulling…', () => api.pullVersions(versions.map(v => v.name), over));
+    versionsState.chosen.clear();
+    toast('Pulled: ' + done.written.join(', '));
+  } catch (error) {
+    toast(error.message, true);
+  }
+  // asked again even after a failure: what did arrive shows
+  versionsState.list = null;
+  showVersions();
+}
+
+async function deleteVersion(version, button) {
+  if (!await confirmDialog('Delete ' + version.name + '?', version.name + ' is removed from the backend for every '
+      + 'workstation of the team. ' + (version.state === 'remoteOnly' ? 'There is no copy in your versions folder. '
+        : 'The folder on this computer stays. ') + 'This cannot be undone.', 'Delete')) return;
+  try {
+    await busy(button, 'Deleting…', () => api.deleteVersion(version.name));
+    if (version.state === 'remoteOnly') {
+      versionsState.list.versions = versionsState.list.versions.filter(v => v !== version);
+    } else {
+      version.state = 'localOnly';
+      version.size = 0;
+    }
+  } catch (error) {
+    toast(error.message, true);
+  }
+  showVersions();
+}
+
 async function overviewView() {
   const overview = await api.overview();
   const page = h('div', {}, h('div', {class: 'head'},
@@ -4625,7 +4787,8 @@ async function settingsView() {
     h('div', {class: 'field'}, h('label', {}, 'Shared flow folders'),
       h('p', {class: 'hint'}, 'Searched for sharedflowbundle/ folders. Shared flows called by a proxy are analyzed and migrated with it.'),
       sharedList),
-    folderField('outputDir', 'Output folder', 'Each migrated proxy is written to <output folder>/<proxy name>, with its shared flows. The source bundles are never modified.', data.checks.outputDir)));
+    folderField('outputDir', 'Output folder', 'Each migrated proxy is written to <output folder>/<proxy name>, with its shared flows. The source bundles are never modified.', data.checks.outputDir),
+    folderField('versionsRoot', 'Versions folder', 'Holds the vNNN-subject/ folders of a proxy, exchanged with the team from the Versions page. Optional.', data.checks.versionsRoot)));
 
   // Token: kept in memory by the app, never shown again once saved
   const tokenInput = h('input', {type: 'password', id: 'f-token', autocomplete: 'off', spellcheck: 'false',
@@ -4723,6 +4886,7 @@ async function settingsView() {
     saveButton.disabled = true;
     try {
       await api.saveSettings(normalize(draft));
+      versionsState.list = null;
       leaveGuard = null;
       toast('Settings saved');
       route();

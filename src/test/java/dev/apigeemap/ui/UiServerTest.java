@@ -1,5 +1,15 @@
 package dev.apigeemap.ui;
 
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.LinkedHashMap;
+import java.util.Base64;
+import java.security.KeyPair;
+import java.net.InetSocketAddress;
+import java.io.OutputStream;
+import java.io.ByteArrayOutputStream;
+import dev.apigeemap.protocol.Keys;
+import dev.apigeemap.protocol.Envelope;
+import com.sun.net.httpserver.HttpServer;
 import dev.apigeemap.protocol.Json;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -84,6 +94,107 @@ class UiServerTest {
         assertEquals(started.get("issuer"), ((Map<?, ?>) Json.parse(metadata.body())).get("issuer"));
 
         assertEquals(false, ((Map<?, ?>) Json.parse(post("/api/idp/stop").body())).get("running"));
+    }
+
+    @Test
+    void versionsAreListedPushedPulledAndDeleted() throws Exception {
+        Path root = tmp.resolve("versions");
+        Files.createDirectories(root.resolve("v001-a/apiproxy"));
+        Files.writeString(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        new Settings(EXAMPLES.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
+                List.of(), root.toString()).save(tmp.resolve("settings.json"));
+        KeyPair keys = Keys.generate();
+        List<String> types = new CopyOnWriteArrayList<>();
+        HttpServer backend = seriesBackend(keys, types);
+        try {
+            Files.writeString(tmp.resolve("backend.properties"), "url=http://127.0.0.1:" + backend.getAddress().getPort()
+                    + "\npublicKey=" + Keys.encode(keys.getPublic()) + "\n");
+            restart();
+            assertEquals(200, send("PUT", "/api/token", "{\"token\": \"t\"}", true).statusCode());
+
+            HttpResponse<String> response = get("/api/versions");
+            assertEquals(200, response.statusCode(), response.body());
+            Map<?, ?> listed = (Map<?, ?>) Json.parse(response.body());
+            assertEquals("oauth", listed.get("series"));
+            assertEquals(List.of("v001-a localOnly", "v002-b remoteOnly"), ((List<?>) listed.get("versions")).stream()
+                    .map(v -> ((Map<?, ?>) v).get("name") + " " + ((Map<?, ?>) v).get("state")).toList());
+            assertEquals(List.of("seriesManifestGet"), types);
+
+            String chosen = "{\"versions\": [\"v001-a\"]}";
+            assertEquals(403, send("POST", "/api/versions/push", chosen, false).statusCode());
+            for (String path : List.of("/api/versions/push", "/api/versions/pull", "/api/versions/delete")) {
+                for (String body : List.of("{}", "[]", "{\"versions\": [], \"version\": \"\"}")) {
+                    assertEquals(400, send("POST", path, body, true).statusCode(), path + " " + body);
+                }
+            }
+
+            types.clear();
+            response = send("POST", "/api/versions/push", chosen, true);
+            assertEquals(200, response.statusCode(), response.body());
+            assertEquals(2, ((List<?>) ((Map<?, ?>) Json.parse(response.body())).get("versions")).size(),
+                    "the manifest of the series");
+            assertEquals(List.of("seriesManifestGet", "seriesBlobPut", "seriesManifestPut"), types);
+
+            // a version held here is written over only when named as such
+            types.clear();
+            assertEquals(409, send("POST", "/api/versions/pull", chosen, true).statusCode());
+            assertEquals(List.of(), types);
+            response = send("POST", "/api/versions/pull",
+                    "{\"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
+            assertEquals(200, response.statusCode(), response.body());
+            assertEquals(List.of("v001-a"), ((Map<?, ?>) Json.parse(response.body())).get("written"));
+
+            response = send("POST", "/api/versions/delete", "{\"version\": \"v002-b\"}", true);
+            assertEquals(200, response.statusCode(), response.body());
+            assertEquals("oauth", ((Map<?, ?>) Json.parse(response.body())).get("series"));
+        } finally {
+            backend.stop(0);
+        }
+    }
+
+    /** A backend keeping the series {@code oauth}, which holds {@code v002-b}, without the checks of the real one. */
+    private static HttpServer seriesBackend(KeyPair keys, List<String> types) throws IOException {
+        Map<String, Object> manifest = new LinkedHashMap<>(Map.of("series", "oauth",
+                "versions", List.of(Map.of("name", "v002-b", "order", 2))));
+        ByteArrayOutputStream uploaded = new ByteArrayOutputStream();
+        Map<String, Object> blob = new LinkedHashMap<>();
+        HttpServer backend = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        backend.createContext("/v1/exchange", exchange -> {
+            try (exchange) {
+                Envelope.Opened opened = Envelope.open(keys.getPrivate(), Keys.keyId(keys.getPublic()),
+                        exchange.getRequestBody().readAllBytes());
+                Map<?, ?> request = (Map<?, ?>) Json.parse(new String(opened.plaintext(), StandardCharsets.UTF_8));
+                Map<?, ?> body = (Map<?, ?>) request.get("body");
+                String type = (String) request.get("type");
+                types.add(type);
+                Object answer = switch (type) {
+                    case "seriesManifestGet" -> Map.of("manifest", manifest);
+                    case "seriesBlobPut" -> {
+                        uploaded.writeBytes(Base64.getDecoder().decode((String) body.get("data")));
+                        blob.putAll(Map.of("id", "u1", "size", uploaded.size(), "sha256", body.get("sha256"), "parts", 1));
+                        yield Map.of("blob", blob);
+                    }
+                    case "seriesManifestPut" -> {
+                        manifest.put("versions", body.get("versions"));
+                        yield Map.of("manifest", manifest);
+                    }
+                    case "seriesBlobGet" -> Map.of("blob", blob, "index", 0,
+                            "data", Base64.getEncoder().encodeToString(uploaded.toByteArray()));
+                    case "seriesDelete" -> Map.of("deleted", body.get("version"), "manifest", manifest);
+                    default -> throw new IllegalStateException(type);
+                };
+                byte[] sealed = opened.exchange().sealResponse(Json.write(Map.of("id", request.get("id"), "ok", true,
+                        "body", answer)).getBytes(StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(200, sealed.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(sealed);
+                }
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        backend.start();
+        return backend;
     }
 
     @Test
