@@ -217,6 +217,35 @@ class UiServerTest {
         }
     }
 
+    @Test
+    void listsTheSeriesForTheSelector() throws Exception {
+        Path root = tmp.resolve("versions");
+        Files.createDirectories(root.resolve("oauth/v001-a/apiproxy"));
+        Files.writeString(root.resolve("oauth/v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        Files.createDirectories(root.resolve("v099-loose"));   // a version folder directly in the root
+        new Settings(EXAMPLES.toString(), List.of(), tmp.resolve("out").toString(), List.of(), Map.of(), Map.of(),
+                List.of(), root.toString()).save(tmp.resolve("settings.json"));
+        KeyPair keys = Keys.generate();
+        HttpServer backend = seriesBackend(keys, new CopyOnWriteArrayList<>());
+        try {
+            Files.writeString(tmp.resolve("backend.properties"), "url=http://127.0.0.1:" + backend.getAddress().getPort()
+                    + "\npublicKey=" + Keys.encode(keys.getPublic()) + "\n");
+            restart();
+            assertEquals(200, send("PUT", "/api/token", "{\"token\": \"t\"}", true).statusCode());
+
+            Map<?, ?> list = (Map<?, ?>) Json.parse(get("/api/versions/series").body());
+            assertEquals(1, ((Number) list.get("loose")).intValue());
+            List<?> series = (List<?>) list.get("series");
+            assertEquals(1, series.size());
+            Map<?, ?> row = (Map<?, ?>) series.get(0);
+            assertEquals("oauth", row.get("name"));
+            assertEquals(true, row.get("local"));
+            assertEquals(true, row.get("remote"));
+        } finally {
+            backend.stop(0);
+        }
+    }
+
     /** A backend keeping the series {@code oauth}, which holds {@code v002-b}, without the checks of the real one. */
     private static HttpServer seriesBackend(KeyPair keys, List<String> types) throws IOException {
         Map<String, Object> manifest = new LinkedHashMap<>(Map.of("series", "oauth",
@@ -233,6 +262,7 @@ class UiServerTest {
                 String type = (String) request.get("type");
                 types.add(type);
                 Object answer = switch (type) {
+                    case "seriesList" -> Map.of("series", List.of(Map.of("series", "oauth")));
                     case "seriesManifestGet" -> Map.of("manifest", manifest);
                     case "seriesBlobPut" -> {
                         uploaded.writeBytes(Base64.getDecoder().decode((String) body.get("data")));

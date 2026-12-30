@@ -588,6 +588,58 @@ class VersionSeriesTest {
         assertTrue(Files.exists(root.resolve(S + "/v001-a")), "the local folder stays");
     }
 
+    @Test
+    void listsLocalAndRemoteSeriesTogether() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("oauth-dev_01/v001-a/apiproxy/x.xml"), "<x/>");
+        write(root.resolve("orders-api/v001-a/apiproxy/x.xml"), "<x/>");
+        VersionSeriesService service = pushing(root);
+        remoteSeries = List.of(Map.of("series", "orders-api"), Map.of("series", "team-only"));
+
+        Map<String, Object> list = service.seriesList();
+
+        assertEquals(List.of("seriesList"), types);
+        assertEquals(0, list.get("loose"));
+        List<?> series = (List<?>) list.get("series");
+        assertEquals(List.of("oauth-dev_01 local", "orders-api local+remote", "team-only remote"),
+                series.stream().map(s -> {
+                    Map<?, ?> row = (Map<?, ?>) s;
+                    String where = (Boolean) row.get("local") ? (Boolean) row.get("remote") ? "local+remote" : "local"
+                            : "remote";
+                    return row.get("name") + " " + where;
+                }).toList());
+    }
+
+    @Test
+    void countsLooseVersionFoldersAsNoSeries() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("v001-flat/apiproxy/x.xml"), "<x/>");   // a version folder directly in the root
+        write(root.resolve("v002-flat/apiproxy/x.xml"), "<x/>");
+        VersionSeriesService service = pushing(root);
+        remoteSeries = List.of();
+
+        Map<String, Object> list = service.seriesList();
+
+        assertEquals(List.of(), list.get("series"));
+        assertEquals(2, list.get("loose"));
+    }
+
+    @Test
+    void listsSeriesByNameWithoutDuplicates() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("b-series/v001-a/apiproxy/x.xml"), "<x/>");
+        write(root.resolve("a-series/v001-a/apiproxy/x.xml"), "<x/>");
+        VersionSeriesService service = pushing(root);
+        remoteSeries = List.of(Map.of("series", "a-series"), Map.of("series", "b-series"));
+
+        List<?> series = (List<?>) service.seriesList().get("series");
+
+        assertEquals(List.of("a-series", "b-series"),
+                series.stream().map(s -> ((Map<?, ?>) s).get("name")).toList());
+        assertTrue(series.stream().allMatch(s -> (Boolean) ((Map<?, ?>) s).get("local")
+                && (Boolean) ((Map<?, ?>) s).get("remote")));
+    }
+
     private static List<String> names(Path folder) throws IOException {
         try (var children = Files.list(folder)) {
             return children.map(p -> p.getFileName().toString()).sorted().toList();
@@ -600,6 +652,8 @@ class VersionSeriesTest {
     private Map<?, ?> blobEnd;
     private Map<?, ?> manifestPut;
     private Map<String, Object> manifest;
+    /** The series the backend reports from {@code seriesList}. */
+    private List<Map<String, Object>> remoteSeries = List.of(Map.of("series", S));
     /** Manifest writes still to refuse, as if another workstation had written first. */
     private int stale;
     /** Whether the blob comes back with a byte changed. */
@@ -679,7 +733,7 @@ class VersionSeriesTest {
                     answer = Map.of("manifest", written);
                 }
             }
-            case "seriesList" -> answer = Map.of("series", List.of(Map.of("series", S)));
+            case "seriesList" -> answer = Map.of("series", remoteSeries);
             case "seriesBlobGet" -> {
                 byte[] all = uploaded.toByteArray();
                 int index = ((Number) body.get("index")).intValue();

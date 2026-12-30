@@ -262,6 +262,7 @@ public final class UiServer {
             case "POST /api/snapshots/import" -> json(exchange, 200,
                     snapshots.importSnapshot(query.get("id"), "true".equals(query.get("apply"))));
             case "POST /api/snapshots/delete" -> json(exchange, 200, snapshots.delete(query.get("id")));
+            case "GET /api/versions/series" -> json(exchange, 200, versions.seriesList());
             case "GET /api/versions" -> json(exchange, 200, versions.list(requiredSeries(query.get("series"))));
             case "GET /api/versions/diff" -> json(exchange, 200,
                     Map.of("diff", versions.diff(requiredSeries(query.get("series")), query.get("a"), query.get("b"))));

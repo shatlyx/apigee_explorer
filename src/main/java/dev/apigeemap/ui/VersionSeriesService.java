@@ -117,6 +117,47 @@ final class VersionSeriesService {
         return names;
     }
 
+    /** The number of version folders sitting directly in the versions root, outside any series subfolder. */
+    private int looseVersions() throws IOException {
+        Path parent = versionsRoot();
+        if (parent == null) return 0;
+        try (Stream<Path> children = Files.list(parent)) {
+            return (int) children.filter(Files::isDirectory)
+                    .filter(f -> FOLDER.matcher(f.getFileName().toString()).matches()).count();
+        }
+    }
+
+    /**
+     * The proxies to choose from: {@code {series: [{name, local, remote}], loose}}, the alpha-sorted union of the
+     * series held here and those the backend keeps, and the count of version folders left directly in the versions
+     * root (a hint that they belong in a proxy subfolder).
+     */
+    Map<String, Object> seriesList() throws IOException {
+        List<String> local = seriesNames();
+        Set<String> remote = new TreeSet<>();
+        try {
+            if (map(service.backend().call("seriesList", Map.of())).get("series") instanceof List<?> all) {
+                for (Object item : all) remote.add(String.valueOf(map(item).get("series")));
+            }
+        } catch (IOException e) {
+            throw failure(e);
+        }
+        Set<String> names = new TreeSet<>(local);
+        names.addAll(remote);
+        List<Map<String, Object>> series = new ArrayList<>();
+        for (String name : names) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", name);
+            row.put("local", local.contains(name));
+            row.put("remote", remote.contains(name));
+            series.add(row);
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("series", series);
+        result.put("loose", looseVersions());
+        return result;
+    }
+
     /**
      * The blob of one version folder: {@code apiproxy/} and {@code sharedflows/<name>/sharedflowbundle/} as in a
      * snapshot, every byte as on disk. The other files of the folder stay out ({@code CHANGES.md} travels in the
