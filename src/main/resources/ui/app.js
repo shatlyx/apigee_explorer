@@ -109,11 +109,13 @@ const api = {
   sendSnapshot: (id, label) => request('POST', '/api/snapshots/send?id=' + encodeURIComponent(id), {label}),
   importSnapshot: (id, apply) => request('POST', '/api/snapshots/import?id=' + encodeURIComponent(id) + (apply ? '&apply=true' : '')),
   deleteSnapshot: id => request('POST', '/api/snapshots/delete?id=' + encodeURIComponent(id)),
-  versions: () => request('GET', '/api/versions'),
-  versionsDiff: (a, b) => request('GET', '/api/versions/diff?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b)),
-  pushVersions: (versions, overwrite) => request('POST', '/api/versions/push', {versions, overwrite}),
-  pullVersions: (versions, overwrite) => request('POST', '/api/versions/pull', {versions, overwrite}),
-  deleteVersion: version => request('POST', '/api/versions/delete', {version}),
+  versionsSeries: () => request('GET', '/api/versions/series'),
+  versions: series => request('GET', '/api/versions?series=' + encodeURIComponent(series)),
+  versionsDiff: (series, a, b) => request('GET', '/api/versions/diff?series=' + encodeURIComponent(series)
+    + '&a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b)),
+  pushVersions: (series, versions, overwrite) => request('POST', '/api/versions/push', {series, versions, overwrite}),
+  pullVersions: (series, versions, overwrite) => request('POST', '/api/versions/pull', {series, versions, overwrite}),
+  deleteVersion: (series, version) => request('POST', '/api/versions/delete', {series, version}),
   library: refresh => request('GET', '/api/documentation' + (refresh ? '?refresh=true' : '')),
   libraryFile: path => request('GET', '/api/documentation/file?path=' + encodeURIComponent(path)),
   librarySave: (path, content, base) => request('POST', '/api/documentation/save', {path, content, base}),
@@ -4287,8 +4289,9 @@ async function deleteSnapshot(snapshot, button) {
 // Versions
 // ---------------------------------------------------------------------------------------------------------------
 
-/** The versions as last asked, and those chosen: going back to the page shows them without asking again. */
-const versionsState = {list: null, asked: null, chosen: new Set(), sending: false};
+/** The series to choose from, the selected one, its versions as last asked and those chosen: going back to the page
+ *  shows them without asking again. */
+const versionsState = {seriesList: null, selected: null, list: null, asked: null, chosen: new Set(), sending: false};
 
 const VERSION_STATES = {
   localOnly: ['local only', '', 'In the versions folder, not on the backend'],
@@ -4308,9 +4311,46 @@ async function versionsView() {
     return h('div', {}, head(), h('div', {style: 'margin-top:16px'},
       empty('No versions folder configured.', h('a', {class: 'button', href: '#/settings'}, 'Open Settings'))));
   }
-  const refresh = h('button', {type: 'button', onclick: () => { versionsState.list = null; route(); }}, 'Refresh');
+  const refresh = h('button', {type: 'button',
+    onclick: () => { versionsState.seriesList = null; versionsState.list = null; route(); }}, 'Refresh');
+  if (!versionsState.seriesList) {
+    versionsState.seriesList = await api.versionsSeries();
+    const names = versionsState.seriesList.series.map(s => s.name);
+    if (!names.includes(versionsState.selected)) {
+      const firstLocal = versionsState.seriesList.series.find(s => s.local);
+      versionsState.selected = firstLocal ? firstLocal.name : (names[0] || null);
+      versionsState.list = null;
+      versionsState.chosen = new Set();
+    }
+  }
+  const seriesInfo = versionsState.seriesList;
+  const selector = h('select', {'aria-label': 'Proxy',
+    onchange: () => {
+      versionsState.selected = selector.value;
+      versionsState.list = null;
+      versionsState.chosen = new Set();
+      versionsState.compareFrom = undefined;
+      versionsState.compareTo = undefined;
+      route();
+    }},
+    seriesInfo.series.map(s => h('option', {value: s.name}, s.name + (s.local ? '' : ' · backend only'))));
+  if (versionsState.selected) selector.value = versionsState.selected;
+  const picker = seriesInfo.series.length
+    ? h('label', {style: 'margin-right:auto'}, 'Proxy ', selector) : null;
+
+  if (!seriesInfo.series.length) {
+    const page = h('div', {}, head(h('div', {class: 'actions'}, refresh)));
+    const hint = seriesInfo.loose
+      ? empty('Found ' + seriesInfo.loose + ' version folder(s) directly in your versions folder. Put each proxy\u2019s '
+          + 'versions in a subfolder named after the proxy (for example oauth-dev_01/).')
+      : empty('No proxy series yet, neither in your versions folder nor on the backend.',
+          h('a', {class: 'button', href: '#/settings'}, 'Open Settings'));
+    page.append(h('div', {style: 'margin-top:16px'}, hint));
+    return page;
+  }
+
   if (!versionsState.list) {
-    versionsState.list = await api.versions();
+    versionsState.list = await api.versions(versionsState.selected);
     versionsState.asked = new Date();
   }
   const list = versionsState.list;
@@ -4331,7 +4371,7 @@ async function versionsView() {
   };
   update();
 
-  const page = h('div', {}, head(h('div', {class: 'actions'}, push, pull, refresh)));
+  const page = h('div', {}, head(h('div', {class: 'actions'}, picker, push, pull, refresh)));
   page.append(h('p', {class: 'sub'}, list.series ? 'Series ' + list.series + ', list as of ' : 'List as of ',
     versionsState.asked.toLocaleString(), '.'));
   if (!list.versions.length) {
@@ -4396,7 +4436,7 @@ function versionsComparison(names) {
     const {compareFrom: a, compareTo: b} = versionsState;
     result.replaceChildren();
     try {
-      const {diff} = await busy(compare, 'Comparing…', () => api.versionsDiff(a, b));
+      const {diff} = await busy(compare, 'Comparing…', () => api.versionsDiff(versionsState.selected, a, b));
       // another pair may have been picked meanwhile
       if (a !== versionsState.compareFrom || b !== versionsState.compareTo) return;
       result.replaceChildren(diff ? h('div', {class: 'file'}, unifiedDiffView(diff))
@@ -4424,7 +4464,8 @@ async function pushVersions(versions, button, update) {
   versionsState.sending = true;
   update();
   try {
-    const manifest = await busy(button, 'Pushing…', () => api.pushVersions(versions.map(v => v.name), over));
+    const manifest = await busy(button, 'Pushing…',
+      () => api.pushVersions(versionsState.selected, versions.map(v => v.name), over));
     const sent = new Map(manifest.versions.map(entry => [entry.name, entry]));
     for (const version of versions) {
       version.state = 'same';
@@ -4454,15 +4495,17 @@ async function pullVersions(versions, button, update) {
   versionsState.sending = true;
   update();
   try {
-    const done = await busy(button, 'Pulling…', () => api.pullVersions(versions.map(v => v.name), over));
+    const done = await busy(button, 'Pulling…',
+      () => api.pullVersions(versionsState.selected, versions.map(v => v.name), over));
     versionsState.chosen.clear();
     toast('Pulled: ' + done.written.join(', '));
   } catch (error) {
     toast(error.message, true);
   }
   versionsState.sending = false;
-  // asked again even after a failure: what did arrive shows
+  // asked again even after a failure: what did arrive shows, and a backend-only proxy is now local
   versionsState.list = null;
+  versionsState.seriesList = null;
   showVersions();
 }
 
@@ -4471,7 +4514,7 @@ async function deleteVersion(version, button) {
       + 'workstation of the team. ' + (version.state === 'remoteOnly' ? 'There is no copy in your versions folder. '
         : 'The folder on this computer stays. ') + 'This cannot be undone.', 'Delete')) return;
   try {
-    await busy(button, 'Deleting…', () => api.deleteVersion(version.name));
+    await busy(button, 'Deleting…', () => api.deleteVersion(versionsState.selected, version.name));
     if (version.state === 'remoteOnly') {
       versionsState.list.versions = versionsState.list.versions.filter(v => v !== version);
     } else {
