@@ -4287,7 +4287,7 @@ async function deleteSnapshot(snapshot, button) {
 // ---------------------------------------------------------------------------------------------------------------
 
 /** The versions as last asked, and those chosen: going back to the page shows them without asking again. */
-const versionsState = {list: null, asked: null, chosen: new Set()};
+const versionsState = {list: null, asked: null, chosen: new Set(), sending: false};
 
 const VERSION_STATES = {
   localOnly: ['local only', '', 'In the versions folder, not on the backend'],
@@ -4319,13 +4319,14 @@ async function versionsView() {
 
   const local = () => list.versions.filter(v => chosen.has(v.name) && v.state !== 'remoteOnly');
   const remote = () => list.versions.filter(v => chosen.has(v.name) && v.state !== 'localOnly');
-  const push = h('button', {type: 'button', class: 'primary', onclick: () => pushVersions(local(), push)});
-  const pull = h('button', {type: 'button', onclick: () => pullVersions(remote(), pull)});
+  const push = h('button', {type: 'button', class: 'primary', onclick: () => pushVersions(local(), push, update)});
+  const pull = h('button', {type: 'button', onclick: () => pullVersions(remote(), pull, update)});
   const update = () => {
-    push.textContent = 'Push selected' + (local().length ? ' (' + local().length + ')' : '');
-    pull.textContent = 'Pull selected' + (remote().length ? ' (' + remote().length + ')' : '');
-    push.disabled = !local().length;
-    pull.disabled = !remote().length;
+    for (const [button, text, count] of [[push, 'Push selected', local().length], [pull, 'Pull selected', remote().length]]) {
+      // the one at work keeps its spinner
+      if (!button.querySelector('.spinner')) button.textContent = text + (count ? ' (' + count + ')' : '');
+      button.disabled = versionsState.sending || !count;
+    }
   };
   update();
 
@@ -4353,7 +4354,7 @@ async function versionsView() {
       });
       update();
     }});
-  const view = table(['', 'Version', {label: 'Order', class: 'num'}, 'State', {label: 'Size', class: 'num'}, 'Changes', ''],
+  const grid = table(['', 'Version', {label: 'Order', class: 'num'}, 'State', {label: 'Size', class: 'num'}, 'Changes', ''],
     list.versions.map((version, i) => {
       const [label, style, title] = VERSION_STATES[version.state];
       const remove = version.state === 'localOnly' ? null
@@ -4370,8 +4371,8 @@ async function versionsView() {
           : h('span', {class: 'sub'}, 'none')),
         h('td', {class: 'nowrap'}, remove));
     }));
-  view.querySelector('th').append(all);
-  page.append(view);
+  grid.querySelector('th').append(all);
+  page.append(grid);
   for (const [title, text] of [['Changelog', list.changelog], ['Summary of the versions', list.versionsSummary]]) {
     if (text) page.append(h('details', {style: 'margin-top:16px'}, h('summary', {}, title), markdown(text)));
   }
@@ -4383,11 +4384,13 @@ function showVersions() {
   if (location.hash.startsWith('#/versions')) route();
 }
 
-async function pushVersions(versions, button) {
+async function pushVersions(versions, button, update) {
   const over = versions.filter(v => v.state === 'differs').map(v => v.name);
   if (over.length && !await confirmDialog('Replace the copy of the team?', 'These versions differ on the backend: '
       + over.join(', ') + '. Their copy there will be replaced by yours, for every workstation of the team. '
       + 'This cannot be undone.', 'Replace')) return;
+  versionsState.sending = true;
+  update();
   try {
     const manifest = await busy(button, 'Pushing…', () => api.pushVersions(versions.map(v => v.name), over));
     const sent = new Map(manifest.versions.map(entry => [entry.name, entry]));
@@ -4405,14 +4408,19 @@ async function pushVersions(versions, button) {
     versionsState.list = null;
     toast(error.message, true);
   }
+  versionsState.sending = false;
   showVersions();
 }
 
-async function pullVersions(versions, button) {
-  const over = versions.filter(v => v.state !== 'remoteOnly').map(v => v.name);
+async function pullVersions(versions, button, update) {
+  // a folder named the same but for the case is written over too where the filesystem ignores case
+  const held = new Set(versionsState.list.versions.filter(v => v.state !== 'remoteOnly').map(v => v.name.toLowerCase()));
+  const over = versions.filter(v => held.has(v.name.toLowerCase())).map(v => v.name);
   if (over.length && !await confirmDialog('Write over your files?', 'These versions are already in your versions folder: '
       + over.join(', ') + '. Their proxy and shared flow files become those of the backend: changes made here are lost, '
       + 'and files the backend does not have are removed. This cannot be undone.', 'Write over')) return;
+  versionsState.sending = true;
+  update();
   try {
     const done = await busy(button, 'Pulling…', () => api.pullVersions(versions.map(v => v.name), over));
     versionsState.chosen.clear();
@@ -4420,6 +4428,7 @@ async function pullVersions(versions, button) {
   } catch (error) {
     toast(error.message, true);
   }
+  versionsState.sending = false;
   // asked again even after a failure: what did arrive shows
   versionsState.list = null;
   showVersions();

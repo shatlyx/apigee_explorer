@@ -144,6 +144,32 @@ class UiServerTest {
             assertEquals(200, response.statusCode(), response.body());
             assertEquals(List.of("v001-a"), ((Map<?, ?>) Json.parse(response.body())).get("written"));
 
+            Map<?, ?> checks = (Map<?, ?>) ((Map<?, ?>) Json.parse(get("/api/settings").body())).get("checks");
+            assertEquals("1 version(s) found", ((Map<?, ?>) checks.get("versionsRoot")).get("message"));
+
+            // a folder whose name differs only by case is held here too (renamed in two steps for such a filesystem)
+            Files.move(root.resolve("v001-a"), root.resolve("renaming"));
+            Files.move(root.resolve("renaming"), root.resolve("v001-A"));
+            types.clear();
+            assertEquals(409, send("POST", "/api/versions/pull", chosen, true).statusCode());
+            assertEquals(List.of(), types);
+            response = send("POST", "/api/versions/pull",
+                    "{\"versions\": [\"v001-a\"], \"overwrite\": [\"v001-a\"]}", true);
+            assertEquals(200, response.statusCode(), response.body());
+            // back to one folder named v001-a: a case sensitive filesystem holds both
+            List<String> held;
+            try (var children = Files.list(root)) {
+                held = children.map(p -> p.getFileName().toString()).toList();
+            }
+            if (held.contains("v001-a")) {
+                try (var walk = Files.walk(root.resolve("v001-A"))) {
+                    for (Path left : walk.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(left);
+                }
+            } else {
+                Files.move(root.resolve("v001-A"), root.resolve("renaming"));
+                Files.move(root.resolve("renaming"), root.resolve("v001-a"));
+            }
+
             // the team's copy that differs is replaced only when named as such
             Files.writeString(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"2\"/>");
             types.clear();

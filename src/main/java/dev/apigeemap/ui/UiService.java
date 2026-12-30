@@ -235,7 +235,16 @@ final class UiService {
             }
         }
         checks.put("proxiesRoot", root);
-        checks.put("versionsRoot", folder("versions folder", s.versionsRoot(), ""));
+        PathCheck versions = folder("versions folder", s.versionsRoot(), "");
+        if (versions.exists()) {
+            try {
+                int count = new VersionSeriesService(this).scan().size();
+                versions = new PathCheck(versions.path(), true, count + " version(s) found");
+            } catch (IOException | RuntimeException e) {
+                versions = new PathCheck(versions.path(), false, e.getMessage());
+            }
+        }
+        checks.put("versionsRoot", versions);
         List<PathCheck> sharedFlows = new ArrayList<>();
         for (String dir : s.sharedFlowDirs()) {
             PathCheck check = folder("shared flow folder", dir, "");

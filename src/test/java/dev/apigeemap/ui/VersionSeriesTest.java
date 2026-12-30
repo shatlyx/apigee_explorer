@@ -29,6 +29,7 @@ import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -393,6 +394,72 @@ class VersionSeriesTest {
         assertEquals(422, assertThrows(UiService.UiException.class,
                 () -> service.pull(List.of("v003-/../../out"))).status);
         assertFalse(types.contains("seriesBlobGet"));
+        assertEquals(List.of("v001-a"), names(root));
+    }
+
+    @Test
+    void writesOverANameThatDiffersByCaseOnlyWhenAcknowledged() throws Exception {
+        Path mine = tmp.resolve("mine");
+        Path theirs = tmp.resolve("theirs");
+        write(mine.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        write(theirs.resolve("v001-A/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\" revision=\"mine\"/>");
+        pushing(mine).push("v001-a");
+        VersionSeriesService other = workstation(theirs);
+
+        UiService.UiException refused = assertThrows(UiService.UiException.class,
+                () -> other.pull(List.of("v001-a")));
+
+        assertEquals(409, refused.status);
+        assertTrue(refused.getMessage().contains("v001-A"), refused.getMessage());
+        assertEquals(List.of("v001-A"), names(theirs));
+        assertEquals("<APIProxy name=\"oauth\" revision=\"mine\"/>",
+                Files.readString(theirs.resolve("v001-A/apiproxy/oauth.xml")));
+        assertEquals(List.of("v001-a"), other.pull(List.of("v001-a"), List.of("v001-a")));
+    }
+
+    @Test
+    void namesTheVersionWhenWhatArrivedCannotBeRead() throws Exception {
+        Path mine = tmp.resolve("mine");
+        Path theirs = tmp.resolve("theirs");
+        Files.createDirectories(theirs);
+        write(mine.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        pushing(mine).push("v001-a");
+        VersionSeriesService other = workstation(theirs);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            zip.putNextEntry(new ZipEntry("stray.txt"));
+            zip.closeEntry();
+        }
+        uploaded.reset();
+        uploaded.writeBytes(bytes.toByteArray());
+        blobEnd = Map.of("sha256", SnapshotService.sha256(bytes.toByteArray()));
+
+        UiService.UiException refused = assertThrows(UiService.UiException.class,
+                () -> other.pull(List.of("v001-a")));
+
+        assertEquals(422, refused.status);
+        assertTrue(refused.getMessage().contains("v001-a"), refused.getMessage());
+        assertFalse(refused.getMessage().contains("snapshot"), refused.getMessage());
+        assertEquals(List.of(), names(theirs));
+    }
+
+    @Test
+    void refusesANameNoFolderCanTake() throws Exception {
+        Path root = tmp.resolve("versions");
+        write(root.resolve("v001-a/apiproxy/oauth.xml"), "<APIProxy name=\"oauth\"/>");
+        VersionSeriesService service = pushing(root);
+        for (String bad : List.of("*", "?", "\"", "<", ">", "|")) {
+            String name = "v002-b" + bad;
+            manifest = new LinkedHashMap<>(Map.of("series", "oauth", "versions", List.of(
+                    Map.of("name", name, "order", 2, "blob", "u1"))));
+            types.clear();
+
+            UiService.UiException refused = assertThrows(UiService.UiException.class,
+                    () -> service.pull(List.of(name)), name);
+
+            assertEquals(422, refused.status, name);
+            assertEquals(List.of("seriesManifestGet"), types, name);
+        }
         assertEquals(List.of("v001-a"), names(root));
     }
 

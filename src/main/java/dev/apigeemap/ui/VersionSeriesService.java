@@ -275,9 +275,11 @@ final class VersionSeriesService {
     /**
      * Writes chosen versions of the backend into the versions root and gives their names. Each one is fetched and
      * checked whole before anything of it is written. Over a version held here, the files a blob carries become those
-     * of the backend and the others stay. The documents of the versions root are left alone.
+     * of the backend and the others stay. The documents of the versions root are left alone. A folder whose name
+     * differs only by case from a chosen version is not written over unless that version is in {@code confirmed}:
+     * 409, since a filesystem that ignores case takes both names for one folder.
      */
-    List<String> pull(List<String> versions) throws IOException {
+    List<String> pull(List<String> versions, List<?> confirmed) throws IOException {
         Path root = root();
         if (root == null) {
             throw new UiService.UiException(409, "Set an existing versions folder in Settings first");
@@ -293,7 +295,8 @@ final class VersionSeriesService {
         for (String version : versions) {
             Map<?, ?> entry = listed.get(version);
             if (entry == null) throw new UiService.UiException(404, "No such version on the backend: " + version);
-            if (!FOLDER.matcher(version).matches() || version.chars().anyMatch(c -> c < ' ' || "/\\:".indexOf(c) >= 0)) {
+            if (!FOLDER.matcher(version).matches()
+                    || version.chars().anyMatch(c -> c < ' ' || "/\\:*?\"<>|".indexOf(c) >= 0)) {
                 throw new UiService.UiException(422, "Not the name of a version folder: " + version);
             }
             if (entry.get("blob") == null) {
@@ -305,10 +308,16 @@ final class VersionSeriesService {
         for (String version : versions) {
             Map<?, ?> entry = listed.get(version);
             byte[] bytes = blob(backend, String.valueOf(entry.get("blob")), version);
+            if (!confirmed.contains(version)) keepOtherCase(root, version);
             write(root, version, bytes, text(entry.get("changes")));
             written.add(version);
         }
         return written;
+    }
+
+    /** {@link #pull(List, List)} with nothing confirmed. */
+    List<String> pull(List<String> versions) throws IOException {
+        return pull(versions, List.of());
     }
 
     /** Removes a version from the backend, not from here, and gives the manifest left. */
@@ -380,13 +389,25 @@ final class VersionSeriesService {
         return bytes;
     }
 
+    private static void keepOtherCase(Path root, String version) throws IOException {
+        try (Stream<Path> children = Files.list(root)) {
+            String other = children.map(child -> child.getFileName().toString())
+                    .filter(name -> name.equalsIgnoreCase(version) && !name.equals(version))
+                    .findFirst().orElse(null);
+            if (other != null) {
+                throw new UiService.UiException(409, other + " is already in the versions folder and differs from "
+                        + version + " by case only: refresh and confirm that it can be written over");
+            }
+        }
+    }
+
     /**
      * Writes the bundles of a zip and {@code CHANGES.md} under {@code root/version}. A new folder is made beside and
      * moved into place once complete, so that a failure leaves no part of it.
      */
     private void write(Path root, String version, byte[] bytes, String changes) throws IOException {
         Map<String, SnapshotService.ZipFile> files = new TreeMap<>();
-        SnapshotService.unzip(bytes).forEach((bundle, content) -> content.forEach((path, file) -> {
+        unzip(version, bytes).forEach((bundle, content) -> content.forEach((path, file) -> {
             String name = bundle + (bundle.startsWith("sharedflows/") ? "/sharedflowbundle/" : "/") + path;
             if (!inBlob(name)) throw new UiService.UiException(422, "Unexpected entry in " + version + ": " + name);
             files.put(name, file);
@@ -411,6 +432,17 @@ final class VersionSeriesService {
             try (Stream<Path> walk = Files.walk(staging)) {
                 for (Path left : walk.sorted(Comparator.reverseOrder()).toList()) Files.delete(left);
             }
+        }
+    }
+
+    /** {@link SnapshotService#unzip}, its refusals said of the version. */
+    private static Map<String, Map<String, SnapshotService.ZipFile>> unzip(String version, byte[] bytes)
+            throws IOException {
+        try {
+            return SnapshotService.unzip(bytes);
+        } catch (UiService.UiException e) {
+            throw new UiService.UiException(e.status,
+                    version + ": " + e.getMessage().replace("he snapshot", "he version"));
         }
     }
 

@@ -275,8 +275,9 @@ public final class UiServer {
             case "POST /api/versions/pull" -> {
                 Map<?, ?> request = request(exchange);
                 List<String> chosen = versionNames(request.get("versions"));
-                keepLocal(chosen, confirmed(request));
-                json(exchange, 200, Map.of("written", versions.pull(chosen)));
+                List<?> confirmed = confirmed(request);
+                keepLocal(chosen, confirmed);
+                json(exchange, 200, Map.of("written", versions.pull(chosen, confirmed)));
             }
             case "POST /api/versions/delete" -> {
                 String version = text(request(exchange).get("version"));
@@ -320,13 +321,15 @@ public final class UiServer {
 
     /**
      * Refuses to pull over a version held here unless it is named in {@code confirmed}: the page may show what was
-     * there when it was opened. Nothing is asked of the backend.
+     * there when it was opened. A name that differs only by case counts as held. Nothing is asked of the backend.
      */
     private void keepLocal(List<String> chosen, List<?> confirmed) throws IOException {
         for (VersionSeriesService.LocalVersion local : versions.scan()) {
-            if (chosen.contains(local.name()) && !confirmed.contains(local.name())) {
-                throw new UiService.UiException(409, local.name()
-                        + " is already in the versions folder: refresh and confirm that it can be written over");
+            for (String version : chosen) {
+                if (version.equalsIgnoreCase(local.name()) && !confirmed.contains(version)) {
+                    throw new UiService.UiException(409, local.name()
+                            + " is already in the versions folder: refresh and confirm that it can be written over");
+                }
             }
         }
     }
